@@ -1,0 +1,6 @@
+out/
+build/
+*.dtb
+*.img
+*.log
+__pycache__/

@@ -1,0 +1,17 @@
+/dts-v1/;
+/include/ "sm8350.dtsi"
+
+/ {
+    model = "Xiaomi Mi 11 Ultra M2102K1C";
+    compatible = "xiaomi,star", "qcom,sm8350";
+
+    // Contiguous high DRAM span across live Banks 1+2 (0xC0000000..0x380000000 = 11 GiB)
+    // verified from Xiaomi 11 Ultra (star, 12 GB SKU) /sys/firmware/fdt.
+    // Bank 0 (0x80000000..0xB7500000) holds ABL/modem/UEFI carveouts; UEFI owns the runtime memory map.
+    memory@c0000000 {
+        device_type = "memory";
+        reg = <0x0 0xc0000000 0x2 0xc0000000>;
+    };
+};
+
+&cpu0 { status = "okay"; };

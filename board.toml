@@ -1,0 +1,145 @@
+schema_version = 2
+
+# Xiaomi 11 Ultra (star / M2102K1C / SM8350, 12 GB RAM / 256 GB UFS)
+# Target OS: iOS 16.7.16 (20H392, iPhone10,3 / D22AP, Darwin 22.6.0 / XNU 8796.141.3, arm64 4 KiB pages).
+# Hardware values verified from live /sys/firmware/fdt, /proc/iomem, sgdisk, and xbl.img on OS1.0.2.0.UKACNXM.
+
+[board]
+name = "star"
+soc = "SM8350"
+soc_source = "sm8350"
+os_profile = "ios-16.7.16-20H392"
+description = "Xiaomi 11 Ultra (M2102K1C, SM8350/Lahaina, 12 GB RAM, 1440x3200)"
+kit = "star"
+example = false
+
+[components]
+include = [
+  "ArmCpu",
+  "ArmDTPlatform",
+  "XnuPrelink",
+  "DarwinBoot",
+  "RamBlock",
+  "VerifiedRoot",
+  "GopFramebuffer",
+  "ArmSmmu4K",
+]
+
+[kernel]
+defconfig = "star_defconfig"
+patch_series = [
+  "soc:patches/xnu/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/series",
+]
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8350.config"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-mockfs-fixture.py",
+  "component:RamBlock",
+]
+
+[kernel.prelink]
+kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_SWEET/mach.development.sweet"
+slide = "-0x1000000"
+early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff005ab4ae0"
+
+[userdata]
+# Verified via sgdisk --print /dev/block/sda on Xiaomi 11 Ultra 256 GB UFS (4096 B sectors).
+first_lba = 0x2a8000
+last_lba = 0x3afb7fa
+lba_bytes = 4096
+
+[device_tree]
+source = "device:dts/star.dts"
+include_dirs = ["soc:dts"]
+
+[firmware]
+config = "star"
+dsc = "Platforms/Xiaomi/starPkg/star.dsc"
+fd = "Build/starPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+source = "https://github.com/lsqgg/uefi-star"
+revision = "3cbd5bb1fa37a41563b7f496280cd8bf41f9334f"
+patches = [
+  "Resources/MuPatches/Auth-Service.patch",
+  "Resources/MuPatches/Boot-Manager.patch",
+  "Resources/MuPatches/Timer.patch",
+  "Resources/MuPatches/Usb-Bus.patch",
+]
+submodules = [
+  "Common/Mu",
+  "Common/Mu_OEM_Sample",
+  "Silicium-ACPI",
+  "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl",
+]
+packages = [
+  "{uefi}",
+  "{uefi}/Platforms/Xiaomi",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{edk2}",
+  "{uefi}/Common/Mu",
+  "{uefi}/Common/Mu_OEM_Sample",
+  "{uefi}/Silicon/Qualcomm",
+  "{uefi}/Silicon/Silicium",
+  "{uefi}/Silicium-ACPI",
+  "{uefi}/Silicium-ACPI/Platforms/Xiaomi",
+  "{uefi}/Silicium-ACPI/Silicon/Qualcomm",
+]
+
+[firmware.defines]
+DEVICE_MODEL = "0"
+BUILDID_STRING = "UniXNU-star"
+ENABLE_SECUREBOOT = "0"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+UNIXNU_PAYLOAD = "1"
+
+[bootimg.image]
+header_version = 3
+pagesize = 4096
+
+[payload]
+volume = "STARXNU"
+size_mib = 24
+loader = "firmware"
+title = "Xiaomi 11 Ultra iOS 16.7.16"
+timeout = 5
+tools = true
+dram_size = "0x2c0000000"
+panic_screen = false
+kernel_args = [
+  "-v",
+  "debug=0xc",
+  "serial=3",
+  "cpus=1",
+  "keepsyms=1",
+  "-noprogress",
+  "nointr_consio=1",
+  "wdt=-1",
+  "sweetecon=1",
+]
+
+[payload.adt]
+cpu_topology = "smp"
+root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
+owned_memory_size = "0x80000000"
+packed_data_ramdisk = true
+persistent_data = false
+chip_id = "8350"
+unique_chip_id = "required"
+cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
+psci_method = "smc"
+
+# SM8350 GICv3: GICD 0x17a00000 (0x10000) + GICR 0x17a60000 (0x100000)
+[adt.arm-io.gic.bytes]
+reg = "0000a0170000000000000100000000000000a617000000000000100000000000"
+
+[package]
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"ios-16.7.16-20H392" = "star_defconfig"

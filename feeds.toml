@@ -1,0 +1,6 @@
+[[source]]
+name = "sm8350"
+kind = "soc"
+git = "https://github.com/lsqgg/UniXNU-star"
+commit = "LOCAL"
+local = "soc/sm8350"

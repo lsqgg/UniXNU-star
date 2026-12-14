@@ -1,0 +1,140 @@
+name: Build UniXNU-star (iOS 16.7.16)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Build mode: chain (full boot.img), kernel, firmware"
+        type: choice
+        options: ["chain", "kernel", "firmware"]
+        default: "chain"
+      unique_chip_id:
+        description: "Nonzero 16-hex-digit platform seed (optional; overrides default bring-up seed)"
+        type: string
+        default: "0123456789abcdef"
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  OS_PROFILE: ios-16.7.16-20H392
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Checkout UniXNU-star (device)
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Checkout UniXNU (with ios-16.7.16-20H392 profile)
+        uses: actions/checkout@v4
+        with:
+          repository: dragon120820/UniXNU
+          ref: main
+          path: UniXNU
+
+      - name: Checkout uefi-star
+        uses: actions/checkout@v4
+        with:
+          repository: lsqgg/uefi-star
+          ref: main
+          path: uefi-star
+          submodules: false
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install host tools
+        run: |
+          brew install llvm lld mtools dtc acpica
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          clang --version | head -n 1
+          "$(brew --prefix llvm)/bin/clang" --version | head -n 1
+          iasl -v | head -n 2
+
+      - name: Verify star.dts compiles
+        run: |
+          cd device
+          dtc -I dts -O dtb -i soc/sm8350/dts -o "$RUNNER_TEMP/star.dtb" dts/star.dts
+          ls -lh "$RUNNER_TEMP/star.dtb"
+
+      - name: Repair upstream UniXNU submodule pins (B7)
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          git update-index --cacheinfo 160000,93a5030c5d983d0ef90f0fca93879d6e36ad1ba8,drivers/ArmCpu
+          git update-index --cacheinfo 160000,ef4fe4f9ec59faa04eba24025bac0fa2985dbe5b,kits/XnuPrelink
+
+      - name: Build UniXNU-star
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID || inputs.unique_chip_id || '0123456789abcdef' }}
+          MODE: ${{ inputs.mode || 'chain' }}
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          python3 ./unixnu fetch --device ../device
+          python3 ./unixnu defconfig star_defconfig --device ../device --os "$OS_PROFILE"
+
+          if [ "$MODE" = "kernel" ] || [ "$MODE" = "chain" ]; then
+            python3 ./unixnu build kernel --device ../device --os "$OS_PROFILE" --skip-prelink
+          fi
+
+          if [ "$MODE" = "chain" ]; then
+            python3 ./unixnu build payload --device ../device --os "$OS_PROFILE" --uefi ../uefi-star \
+              --unique-chip-id "$CHIP_ID"
+            PAYLOAD=$(ls out/*/*/*/payload/payload.img | head -n 1)
+            test -f "$PAYLOAD"
+            sha256sum "$PAYLOAD"
+            cat out/*/*/*/payload/payload.json
+          fi
+
+          if [ "$MODE" = "firmware" ] || [ "$MODE" = "chain" ]; then
+            python3 ./unixnu build firmware --device ../device --os "$OS_PROFILE" --uefi ../uefi-star --target RELEASE
+            FD=$(ls ../uefi-star/Build/starPkg/*_CLANGPDB/FV/SILICIUM_UEFI.fd | head -n 1)
+            test -f "$FD"
+            sha256sum "$FD"
+          fi
+
+          if [ "$MODE" = "chain" ]; then
+            DTB=../uefi-star/Resources/DTBs/star.dtb
+            test -f "$DTB"
+            python3 ./unixnu bootimg --device ../device --os "$OS_PROFILE" --uefi ../uefi-star \
+              --fd "$FD" --dtb "$DTB" --ramdisk "$PAYLOAD" -o out/boot/boot.img
+            ls -lh out/boot/boot.img
+            sha256sum out/boot/boot.img
+            cat out/boot/boot.json
+          fi
+
+      - name: Upload boot.img (chain)
+        if: ${{ (inputs.mode || 'chain') == 'chain' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: star-ios16.7-bootimg
+          retention-days: 7
+          path: |
+            UniXNU/out/boot/boot.img
+            UniXNU/out/boot/boot.json
+            UniXNU/out/*/*/*/payload/payload.json
+          if-no-files-found: error
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: star-build-logs
+          retention-days: 3
+          path: |
+            UniXNU/out/star/*/*/logs/*.log
+          if-no-files-found: ignore
