@@ -101,7 +101,13 @@ jobs:
           fi
 
           if [ "$MODE" = "firmware" ] || [ "$MODE" = "chain" ]; then
-            python3 ./unixnu build firmware --device ../device --os "$OS_PROFILE" --uefi ../uefi-star --target RELEASE
+            git -C ../uefi-star submodule update --init --depth 1 -- Mu_Basecore
+            git -C ../uefi-star/Mu_Basecore submodule update --init --depth 1 -- \
+              MdePkg/Library/BaseFdtLib/libfdt \
+              MdePkg/Library/MipiSysTLib/mipisyst \
+              BaseTools/Source/C/BrotliCompress/brotli
+            python3 ./unixnu build firmware --device ../device --os "$OS_PROFILE" \
+              --uefi ../uefi-star --edk2 ../uefi-star/Mu_Basecore --target RELEASE
             FD=$(ls ../uefi-star/Build/starPkg/*_CLANGPDB/FV/SILICIUM_UEFI.fd | head -n 1)
             test -f "$FD"
             sha256sum "$FD"
