@@ -52,7 +52,7 @@ diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
 --- a/osfmk/arm64/sweet_early.c
 +++ b/osfmk/arm64/sweet_early.c
-@@ -12,13 +12,13 @@
+@@ -12,12 +12,12 @@
  #include <kern/misc_protos.h>
  #include <pexpert/pexpert.h>
  
