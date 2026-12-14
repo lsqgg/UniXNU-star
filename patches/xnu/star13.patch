@@ -1,0 +1,33 @@
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -800,4 +800,3 @@
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", cntvctl);
+-	/* disable the physical timer as a precaution, as its registers reset to architecturally unknown values */
+-	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTP_CTL_EL0_IMASKED);
++	/* star uses CNTV only. Physical timer access faults on this platform. */
+ }
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -823,3 +823,5 @@
+ #if KPERF
++	printf("STAR13 kperf enter\n");
+ 	kperf_init_early();
++	printf("STAR13 kperf returned\n");
+ #endif
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -225,4 +225,5 @@
+ 	}
+-	sweet_cpu_clocks();
++	(void)&sweet_cpu_clocks; /* No SDM845 OSM registers on star. */
++	IOLog("STAR13 registering platform expert\n");
+ 	registerService();
+ 	IOLog("SWEET: platform expert registered\n");
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -662,4 +662,3 @@
+ 	sweet_touch_init();
+-	sweet_gpu_probe();
+-	sweet_usb_probe();
++	printf("STAR13 legacy GPU and USB probes disabled\n");
+ 	return 0;

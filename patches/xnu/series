@@ -1,3 +1,4 @@
 # Board-specific XNU 8796 patches for Xiaomi 11 Ultra (star).
 device:patches/xnu/iokitcpp-kernel-content.patch
 device:patches/xnu/star-early-fb-sm8350.patch
+device:patches/xnu/star13.patch

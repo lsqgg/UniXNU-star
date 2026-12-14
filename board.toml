@@ -99,8 +99,9 @@ SHIP_MODE = "FALSE"
 UNIXNU_PAYLOAD = "1"
 
 [bootimg.image]
-# header_version 0 (default) avoids ABL prepending vendor_boot's vendor_ramdisk
+# header_version 0 avoids ABL prepending vendor_boot's vendor_ramdisk
 # before our FAT16 STARXNU payload.img.
+header_version = 0
 pagesize = 4096
 
 [payload]
@@ -136,9 +137,14 @@ unique_chip_id = "required"
 cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
 psci_method = "smc"
 
-# SM8350 GICv3: GICD 0x17a00000 (0x10000) + GICR 0x17a60000 (0x100000)
+# SM8350 GICv3 relative to arm-io soc_base_phys (0x17000000):
+# GICD +0x00a00000 (0x17a00000, size 0x10000) + GICR +0x00a60000 (0x17a60000, size 0x100000)
 [adt.arm-io.gic.bytes]
-reg = "0000a0170000000000000100000000000000a617000000000000100000000000"
+reg = "0000a0000000000000000100000000000000a600000000000000100000000000"
+
+[adt.arm-io.gic.u32]
+# SM8350 armv8-timer virtual timer is PPI 11 -> INTID 27 (16+11), not SDM845's 19.
+virtual-timer-intid = 27
 
 # Xiaomi 11 Ultra (star) continuous splash framebuffer: 0xEA600000 + 0x02400000 (1440x3200x32bpp)
 [adt.sweet-fbcon.bytes]
