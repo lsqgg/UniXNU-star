@@ -62,7 +62,7 @@ config = "star"
 dsc = "Platforms/Xiaomi/starPkg/star.dsc"
 fd = "Build/starPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 source = "https://github.com/lsqgg/uefi-star"
-revision = "3cbd5bb1fa37a41563b7f496280cd8bf41f9334f"
+revision = "2ed415bd924a517bcc79ff48ca03bcc72fd67899"
 patches = [
   "Resources/MuPatches/Auth-Service.patch",
   "Resources/MuPatches/Boot-Manager.patch",
@@ -99,7 +99,8 @@ SHIP_MODE = "FALSE"
 UNIXNU_PAYLOAD = "1"
 
 [bootimg.image]
-header_version = 3
+# header_version 0 (default) avoids ABL prepending vendor_boot's vendor_ramdisk
+# before our FAT16 STARXNU payload.img.
 pagesize = 4096
 
 [payload]
@@ -121,6 +122,7 @@ kernel_args = [
   "nointr_consio=1",
   "wdt=-1",
   "sweetecon=1",
+  "sweetuart=0",
 ]
 
 [payload.adt]
@@ -137,6 +139,19 @@ psci_method = "smc"
 # SM8350 GICv3: GICD 0x17a00000 (0x10000) + GICR 0x17a60000 (0x100000)
 [adt.arm-io.gic.bytes]
 reg = "0000a0170000000000000100000000000000a617000000000000100000000000"
+
+# Xiaomi 11 Ultra (star) continuous splash framebuffer: 0xEA600000 + 0x02400000 (1440x3200x32bpp)
+[adt.sweet-fbcon.bytes]
+reg = "000060ea000000000000400200000000"
+
+[adt.sweet-fbcon.u32]
+width = 1440
+height = 3200
+stride = 5760
+
+# SM8350 debug UART (qcom,qup_uart@98c000); avoids colliding with i3c-master@a84000
+[adt.sweet-geni-uart.bytes]
+reg = "00c09800000000000040000000000000"
 
 [package]
 unixnu = "../UniXNU"
