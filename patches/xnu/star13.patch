@@ -31,3 +31,91 @@
 -	sweet_usb_probe();
 +	printf("STAR13 legacy GPU and USB probes disabled\n");
  	return 0;
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -47,5 +47,5 @@
+     /* FAJITA: the ADT says the truth (SDM845 = Kryo 385); matching the sweet
+      * string left every CPU nub unmatched, so ml_set_max_cpus() never ran and
+      * ml_wait_max_cpus() slept forever in kperf_init_early(). */
+-    "     'IONameMatch'     = 'qcom,kryo385';"
++    "     'IONameMatch'     = ('arm,cortex-a55', 'arm,cortex-a78', 'arm,cortex-x1', 'qcom,kryo385');"
+     "     'IOProbeScore'    = 10000:32;"
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -52,12 +52,12 @@
+ 	uint32_t    off;
+ } usb_cbcr[] = {
+ 	{ "master", 0x0f010 },
+-	{ "sleep", 0x0f014 },
+-	{ "utmi", 0x0f018 },
+-	{ "cfg-noc-axi", 0x0502c },
+-	{ "aggre-axi", 0x8201c },
+-	{ "ahb2phy", 0x6a004 },
+-	{ "clkref", 0x8c010 },
++	{ "sleep", 0x0f018 },
++	{ "utmi", 0x0f01c },
++	{ "cfg-noc-axi", 0x0f07c },
++	{ "aggre-axi", 0x0f080 },
++	{ "phy-aux", 0x0f054 },
++	{ "phy-pipe", 0x0f05c },
+ };
+ 
+ #define DWC3_PA                 0x0a600000
+@@ -76,10 +76,15 @@
+ void
+ sweet_usb_probe(void)
+ {
++	static bool usb_probed;
+ 	int enabled = 1;
+ 	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
+ 	bool clocks_on = true;
+ 
++	if (usb_probed) {
++		return;
++	}
++	usb_probed = true;
+ 	/* sweetusb=0 off, 1 (default) report state only, 2 also start the USB device */
+ 	PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
+ 	if (!enabled) {
+@@ -98,7 +103,7 @@
+ 		    (cbcr[i] & CBCR_CLK_OFF) ? "off" : "on");
+ 	}
+ 	/* DWC3 registers need the GDSC, the master clock and the config-NoC path. */
+-	clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
++	clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF);
+ 	if (!clocks_on) {
+ 		printf("SWEET USB: controller unpowered or unclocked; DWC3 not read\n");
+ 		return;
+@@ -119,19 +124,6 @@
+ 	if (enabled >= 2) {
+ 		sweet_usb_gadget_start(dwc);
+ 	}
+-	if (cbcr[5] & CBCR_CLK_OFF) {
+-		printf("SWEET USB: ahb2phy clock off; QUSB2 PHY not read\n");
+-		return;
+-	}
+-	vm_offset_t phy = ml_io_map(QUSB2_PA, QUSB2_SIZE);
+-	if (phy == 0) {
+-		return;
+-	}
+-	/* DT qcom,qusb-phy-reg-offset order (Linux phy-msm-qusb-v2.c): PORT_TUNE1 0x240,
+-	 * PLL_COMMON_STATUS_ONE 0x1a0, PWR_CTRL1 0x210, INTR_CTRL 0x230,
+-	 * PLL_CORE_INPUT_OVERRIDE 0x0a8, TEST1 0x254. */
+-	printf("SWEET USB: QUSB2 PLL_STATUS 0x%08x PWR_CTRL1 0x%08x PORT_TUNE1 0x%08x TEST1 0x%08x\n",
+-	    usb_rd(phy, 0x1a0), usb_rd(phy, 0x210), usb_rd(phy, 0x240), usb_rd(phy, 0x254));
+ }
+ 
+ /*
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -865,6 +865,10 @@
+ 	 */
+ 	bsd_init_kprintf("calling net_init_run\n");
+ 	net_init_run();
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	extern void sweet_usb_probe(void);
++	sweet_usb_probe();
++#endif
+ #endif /* NETWORKING */
+ 
+ 	bsd_init_kprintf("calling inittodr\n");
