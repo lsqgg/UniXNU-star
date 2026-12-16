@@ -10,7 +10,8 @@ UniXNU Format-2 device repository for **Xiaomi 11 Ultra** (`star`, `M2102K1C`, Q
 | Subsystem | Status | Notes |
 | --- | --- | --- |
 | UEFI -> DarwinBoot -> XNU 8796 | Working | 8-core SMP (`cpus=8 sweetsmp=1`), GICv3, CNTV timer |
-| Display (`AppleCLCD` / FB) | Working | 1440x3200 continuous splash FB, SpringBoard & apps render, zero-nit startup fix |
+| Display (`AppleCLCD` / FB) | Working | 1440x3200 continuous splash FB, SpringBoard & apps render, full 24-bit passthrough |
+| Hardware Backlight & Blanking | Working | SM8350 DSI0 TPG DMA FIFO MIPI DCS `0x51` 11-bit OLED dimming (`0x004..0x7ff`), `0x53 0x28` smooth dimming, `0x28`/`0x29` true display off/on |
 | Touch & Physical Keys | Working | Goodix/SPI touch & power/volume keys (`sweetkeys=1`) |
 | Storage (UFS 3.1 HFS+) | Working | Persistent `rd=ufsroot0 ufsroot=iosroot ufsrw=1 rootrw=1` dual-boot |
 | Battery Telemetry | Working | SM8350 SPMI + QG/GLINK battery reporting (`sweetbattery=35`) |
@@ -18,7 +19,7 @@ UniXNU Format-2 device repository for **Xiaomi 11 Ultra** (`star`, `M2102K1C`, Q
 | USB-ECM Networking (`en0`) | Working | `IOEthernetInterface` + `IONetworkStack` (`192.168.7.2/24`), `configd` managed, NAT/DNS/HTTPS verified |
 | SSH (Dropbear) | Working | Key-only root SSH over `192.168.7.2:22` (persisted on `iosroot`) |
 | Wallpaper persistence | WIP | Lock/Home wallpaper may render white until investigated further |
-| Native Wi-Fi / BT / Audio / GPU | Not yet | QCA6490 PCIe0, audio DSP, hardware backlight/ALS, Adreno 660 acceleration |
+| Native Wi-Fi / BT / Audio / GPU | Not yet | QCA6490 PCIe0, audio DSP, ALS, Adreno 660 acceleration |
 
 ## USB-ECM Networking & Live Console Logs
 

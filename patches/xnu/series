@@ -24,3 +24,4 @@ device:patches/xnu/star44-stable.patch
 device:patches/xnu/star45-net.patch
 device:patches/xnu/star46-net-ssh.patch
 device:patches/xnu/star47-rtc-ssh.patch
+device:patches/xnu/star48-hw-backlight.patch

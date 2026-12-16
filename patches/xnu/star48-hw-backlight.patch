@@ -1,0 +1,437 @@
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -3808,3 +3808,376 @@
+ SYSCTL_PROC(_kern, OID_AUTO, sweetuserland, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+     0, 0, sweet_userland_sysctl, "S", "userland archive of the boot payload");
++
++/*
++ * Star (SM8350 / k2_38_08_0a_mp_dsc_cmd) DSI0 hardware backlight & blanking.
++ *
++ * Uses Qualcomm DSI 6G v2.5 TPG DMA FIFO (0x015C / 0x017C / 0x01EC) so DCS
++ * commands go straight from MMIO without needing DDR DMA buffers or SMMU maps.
++ * Zero register writes happen during early boot; hardware control activates on
++ * the first backlight/power request (disable via boot-arg starhwbl=0).
++ */
++#define STAR_DSI0_PA               0x0ae94000u
++#define STAR_DSI_HW_VERSION        0x0000u
++#define STAR_DSI_CTRL              0x0004u
++#define STAR_DSI_STATUS            0x0008u
++#define STAR_DSI_FIFO_STATUS       0x000cu
++#define STAR_DSI_CMD_DMA_CTRL      0x003cu
++#define STAR_DSI_CMD_MDP_CTRL      0x0040u
++#define STAR_DSI_DMA_CMD_OFFSET    0x0048u
++#define STAR_DSI_DMA_CMD_LENGTH    0x004cu
++#define STAR_DSI_ACK_ERR_STATUS    0x0068u
++#define STAR_DSI_TRIG_CTRL         0x0084u
++#define STAR_DSI_CMD_DMA_SW_TRIG   0x0090u
++#define STAR_DSI_LANE_STATUS       0x00a8u
++#define STAR_DSI_LANE_CTRL         0x00acu
++#define STAR_DSI_TIMEOUT_STATUS    0x00c0u
++#define STAR_DSI_INT_CTRL          0x0110u
++#define STAR_DSI_CLK_CTRL          0x011cu
++#define STAR_DSI_CLK_STATUS        0x0120u
++#define STAR_DSI_TPG_CTRL          0x015cu
++#define STAR_DSI_TPG_CMD_DMA_VAL   0x017cu
++#define STAR_DSI_TPG_FIFO_STATUS   0x01dcu
++#define STAR_DSI_TPG_FIFO_RESET    0x01ecu
++#define STAR_DSI_CMD_COMP_CTRL     0x02a8u
++
++static volatile uint32_t *star_dsi0;
++static int star_dsi_busy;
++static int star_dsi_dim_init;
++static int star_dsi_panel_off;
++static unsigned star_dsi_saved_dbv = 515u;
++static unsigned star_dsi_active_dbv = 0xffffffffu;
++static int star_dsi_last_val = -1;
++static int star_dsi_last_rc = 0;
++static uint32_t star_dsi_last_wait_us;
++static uint32_t star_dsi_last_st_pre, star_dsi_last_st_post;
++static uint32_t star_dsi_last_int_post, star_dsi_last_ack;
++
++static inline uint32_t
++star_dsi_r32(uint32_t off)
++{
++	uint32_t v = star_dsi0[off >> 2];
++	__asm__ volatile("dsb ld" ::: "memory");
++	return v;
++}
++
++static inline void
++star_dsi_w32(uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dsb st" ::: "memory");
++	star_dsi0[off >> 2] = val;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static bool
++star_dsi_hw_enabled(void)
++{
++	int v = 1;
++	(void)PE_parse_boot_argn("starhwbl", &v, sizeof(v));
++	return v != 0;
++}
++
++static bool
++star_dsi_map(void)
++{
++	if (star_dsi0 != NULL) {
++		return true;
++	}
++	vm_offset_t va = ml_io_map((vm_offset_t)STAR_DSI0_PA, 0x1000u);
++	if (va == 0) {
++		return false;
++	}
++	star_dsi0 = (volatile uint32_t *)va;
++	return true;
++}
++
++static int
++star_dsi_fifo_tx(const uint32_t *words, uint32_t nwords, uint32_t byte_len, int use_lpm)
++{
++	if (!star_dsi_map()) {
++		return ENXIO;
++	}
++	bool locked = false;
++	for (unsigned w = 0; w < 600u; ++w) {
++		if (__atomic_exchange_n(&star_dsi_busy, 1, __ATOMIC_ACQUIRE) == 0) {
++			locked = true;
++			break;
++		}
++		delay(50);
++	}
++	if (!locked) {
++		return EBUSY;
++	}
++
++	int rc = 0;
++	uint32_t ctrl = star_dsi_r32(STAR_DSI_CTRL);
++	if ((ctrl & 0x5u) != 0x5u) {
++		rc = ENODEV;
++		goto out;
++	}
++
++	/* Wait for a clean idle window between MDP auto-refresh frames. */
++	uint32_t st = star_dsi_r32(STAR_DSI_STATUS);
++	uint32_t idle_wait = 0;
++	while ((st & 0x6u) != 0 && idle_wait < 25000u) {
++		delay(25);
++		idle_wait += 25;
++		st = star_dsi_r32(STAR_DSI_STATUS);
++	}
++	star_dsi_last_st_pre = st;
++	if ((st & 0x6u) != 0) {
++		rc = ETIMEDOUT;
++		goto out;
++	}
++
++	uint32_t orig_dma_ctrl = star_dsi_r32(STAR_DSI_CMD_DMA_CTRL);
++	uint32_t orig_trig = star_dsi_r32(STAR_DSI_TRIG_CTRL);
++	if ((orig_trig & 0x1000fu) != 0x4u) {
++		star_dsi_w32(STAR_DSI_TRIG_CTRL, (orig_trig & ~0x1000fu) | 0x4u);
++	}
++
++	/* Clear any stale CMD_DMA_DONE status bit without touching mask bits. */
++	uint32_t ic = star_dsi_r32(STAR_DSI_INT_CTRL);
++	star_dsi_w32(STAR_DSI_INT_CTRL, (ic & 0xaaaaaaaaU) | 1u);
++
++	/* Reset TPG FIFO cleanly, then enable TPG DMA FIFO custom-pattern mode. */
++	star_dsi_w32(STAR_DSI_TPG_CTRL, 0u);
++	star_dsi_w32(STAR_DSI_TPG_FIFO_RESET, 1u);
++	delay(2);
++	star_dsi_w32(STAR_DSI_TPG_FIFO_RESET, 0u);
++
++	star_dsi_w32(STAR_DSI_TPG_CTRL, (1u << 1) | (1u << 2) | (3u << 16));
++	for (uint32_t i = 0; i < nwords; ++i) {
++		star_dsi_w32(STAR_DSI_TPG_CMD_DMA_VAL, words[i]);
++	}
++	if ((nwords & 1u) != 0) {
++		star_dsi_w32(STAR_DSI_TPG_CMD_DMA_VAL, 0u);
++	}
++
++	uint32_t dma_ctrl = orig_dma_ctrl & ~((1u << 31) | (1u << 30) | (1u << 26));
++	dma_ctrl |= (1u << 28); /* EMBEDDED_MODE */
++	if (use_lpm) {
++		dma_ctrl |= (1u << 26); /* LOW_POWER */
++	}
++	star_dsi_w32(STAR_DSI_CMD_DMA_CTRL, dma_ctrl);
++	star_dsi_w32(STAR_DSI_DMA_CMD_LENGTH, byte_len);
++	star_dsi_w32(STAR_DSI_CMD_DMA_SW_TRIG, 1u);
++
++	uint32_t waited = 0;
++	uint32_t ipost = star_dsi_r32(STAR_DSI_INT_CTRL);
++	while ((ipost & 1u) == 0 && waited < 20000u) {
++		delay(20);
++		waited += 20;
++		ipost = star_dsi_r32(STAR_DSI_INT_CTRL);
++	}
++	star_dsi_last_wait_us = waited;
++	star_dsi_last_int_post = ipost;
++	star_dsi_last_st_post = star_dsi_r32(STAR_DSI_STATUS);
++	star_dsi_last_ack = star_dsi_r32(STAR_DSI_ACK_ERR_STATUS);
++	if ((ipost & 1u) == 0) {
++		rc = EIO;
++	}
++	star_dsi_w32(STAR_DSI_INT_CTRL, (ipost & 0xaaaaaaaaU) | 1u);
++
++	/* Disable TPG FIFO and restore controller state. */
++	star_dsi_w32(STAR_DSI_TPG_CTRL, 0u);
++	star_dsi_w32(STAR_DSI_TPG_FIFO_RESET, 1u);
++	delay(2);
++	star_dsi_w32(STAR_DSI_TPG_FIFO_RESET, 0u);
++	star_dsi_w32(STAR_DSI_CMD_DMA_CTRL, orig_dma_ctrl);
++	if ((orig_trig & 0x1000fu) != 0x4u) {
++		star_dsi_w32(STAR_DSI_TRIG_CTRL, orig_trig);
++	}
++
++out:
++	star_dsi_last_rc = rc;
++	__atomic_store_n(&star_dsi_busy, 0, __ATOMIC_RELEASE);
++	return rc;
++}
++
++int star_dsi_set_brightness(unsigned dbv, int use_lpm);
++int
++star_dsi_set_brightness(unsigned dbv, int use_lpm)
++{
++	if (dbv > 0x7ffu) {
++		dbv = 0x7ffu;
++	}
++	uint32_t hi = (dbv >> 8) & 0x7u;
++	uint32_t lo = dbv & 0xffu;
++	/* DCS Long Write (0x39), 3 bytes: 51 hi lo (inverted DBV), padded to 8B */
++	uint32_t words[2];
++	words[0] = 0xc0390003u;
++	words[1] = 0xff000051u | (hi << 8) | (lo << 16);
++	return star_dsi_fifo_tx(words, 2, 8, use_lpm);
++}
++
++int star_dsi_dcs_short0(uint8_t cmd, int use_lpm);
++int
++star_dsi_dcs_short0(uint8_t cmd, int use_lpm)
++{
++	uint32_t word = 0x80050000u | (uint32_t)cmd;
++	return star_dsi_fifo_tx(&word, 1, 4, use_lpm);
++}
++
++int star_dsi_dcs_short1(uint8_t cmd, uint8_t param, int use_lpm);
++int
++star_dsi_dcs_short1(uint8_t cmd, uint8_t param, int use_lpm)
++{
++	uint32_t word = 0x80150000u | ((uint32_t)param << 8) | (uint32_t)cmd;
++	return star_dsi_fifo_tx(&word, 1, 4, use_lpm);
++}
++
++int star_dsi_hw_set_level(unsigned level_4095, int is_linear);
++int
++star_dsi_hw_set_level(unsigned level_4095, int is_linear)
++{
++	if (!star_dsi_hw_enabled()) {
++		return ENOTSUP;
++	}
++	if (level_4095 > 4095u) {
++		level_4095 = 4095u;
++	}
++	unsigned dbv;
++	if (is_linear) {
++		/* brightness-nits / BrightnessMilliNits are already linear physical luminance. */
++		dbv = 4u + (unsigned)(((uint64_t)level_4095 * 2043u + 2047u) / 4095u);
++	} else {
++		/* Slider brightness (0..4095) is perceptual: gamma-2.0 maps 2048 -> 515, 4095 -> 2047. */
++		uint64_t sq = (uint64_t)level_4095 * (uint64_t)level_4095;
++		dbv = 4u + (unsigned)((sq * 2043u + 8384512u) / (4095u * 4095u));
++	}
++	if (dbv > 0x7ffu) {
++		dbv = 0x7ffu;
++	}
++	__atomic_store_n(&star_dsi_saved_dbv, dbv, __ATOMIC_RELAXED);
++	if (__atomic_load_n(&star_dsi_panel_off, __ATOMIC_RELAXED) != 0) {
++		return 0;
++	}
++	if (!__atomic_exchange_n(&star_dsi_dim_init, 1, __ATOMIC_ACQ_REL)) {
++		(void)star_dsi_dcs_short1(0x53, 0x28, 0);
++	}
++	if (__atomic_load_n(&star_dsi_active_dbv, __ATOMIC_RELAXED) == dbv) {
++		return 0;
++	}
++	int rc = star_dsi_set_brightness(dbv, 0);
++	if (rc == 0) {
++		__atomic_store_n(&star_dsi_active_dbv, dbv, __ATOMIC_RELAXED);
++		star_dsi_last_val = (int)dbv;
++	}
++	return rc;
++}
++
++int star_dsi_hw_set_power(int on);
++int
++star_dsi_hw_set_power(int on)
++{
++	if (!star_dsi_hw_enabled()) {
++		return ENOTSUP;
++	}
++	if (!on) {
++		__atomic_store_n(&star_dsi_panel_off, 1, __ATOMIC_RELEASE);
++		int rc1 = star_dsi_set_brightness(0, 0);
++		int rc2 = star_dsi_dcs_short0(0x28, 1);
++		__atomic_store_n(&star_dsi_active_dbv, 0u, __ATOMIC_RELAXED);
++		printf("STAR48 BL panel off (saved_dbv=%u rc=%d/%d)\n",
++		    __atomic_load_n(&star_dsi_saved_dbv, __ATOMIC_RELAXED), rc1, rc2);
++		return rc2 != 0 ? rc2 : rc1;
++	} else {
++		int rc1 = star_dsi_dcs_short0(0x29, 1);
++		unsigned dbv = __atomic_load_n(&star_dsi_saved_dbv, __ATOMIC_RELAXED);
++		if (dbv < 4u) {
++			dbv = 515u;
++		}
++		int rc2 = star_dsi_set_brightness(dbv, 0);
++		__atomic_store_n(&star_dsi_active_dbv, dbv, __ATOMIC_RELAXED);
++		__atomic_store_n(&star_dsi_panel_off, 0, __ATOMIC_RELEASE);
++		star_dsi_last_val = (int)dbv;
++		printf("STAR48 BL panel on (dbv=%u rc=%d/%d)\n", dbv, rc1, rc2);
++		return rc2 != 0 ? rc2 : rc1;
++	}
++}
++
++static int
++star_dsi_info_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	if (req->newptr != USER_ADDR_NULL) {
++		return EPERM;
++	}
++	if (!star_dsi_map()) {
++		return ENXIO;
++	}
++	char buf[512];
++	int n = snprintf(buf, sizeof(buf),
++	    "ver=%#x ctrl=%#x st=%#x fifo=%#x dma=%#x mdp=%#x off=%#x len=%#x "
++	    "trig=%#x lane=%#x lctrl=%#x to=%#x ic=%#x clk=%#x clkst=%#x "
++	    "tpg=%#x tpgst=%#x comp=%#x | hwbl off=%d saved=%u active=%u last=%d rc=%d wait=%uus ack=%#x",
++	    star_dsi_r32(STAR_DSI_HW_VERSION),
++	    star_dsi_r32(STAR_DSI_CTRL),
++	    star_dsi_r32(STAR_DSI_STATUS),
++	    star_dsi_r32(STAR_DSI_FIFO_STATUS),
++	    star_dsi_r32(STAR_DSI_CMD_DMA_CTRL),
++	    star_dsi_r32(STAR_DSI_CMD_MDP_CTRL),
++	    star_dsi_r32(STAR_DSI_DMA_CMD_OFFSET),
++	    star_dsi_r32(STAR_DSI_DMA_CMD_LENGTH),
++	    star_dsi_r32(STAR_DSI_TRIG_CTRL),
++	    star_dsi_r32(STAR_DSI_LANE_STATUS),
++	    star_dsi_r32(STAR_DSI_LANE_CTRL),
++	    star_dsi_r32(STAR_DSI_TIMEOUT_STATUS),
++	    star_dsi_r32(STAR_DSI_INT_CTRL),
++	    star_dsi_r32(STAR_DSI_CLK_CTRL),
++	    star_dsi_r32(STAR_DSI_CLK_STATUS),
++	    star_dsi_r32(STAR_DSI_TPG_CTRL),
++	    star_dsi_r32(STAR_DSI_TPG_FIFO_STATUS),
++	    star_dsi_r32(STAR_DSI_CMD_COMP_CTRL),
++	    star_dsi_panel_off, star_dsi_saved_dbv, star_dsi_active_dbv,
++	    star_dsi_last_val, star_dsi_last_rc, star_dsi_last_wait_us, star_dsi_last_ack);
++	if (n < 0) {
++		return EIO;
++	}
++	if ((size_t)n >= sizeof(buf)) {
++		n = (int)sizeof(buf) - 1;
++	}
++	return SYSCTL_OUT(req, buf, (size_t)n + 1);
++}
++SYSCTL_PROC(_kern, OID_AUTO, star_dsi_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, star_dsi_info_sysctl, "A", "SM8350 DSI0 read-only register snapshot");
++
++static int
++star_dsi_bl_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int val = star_dsi_last_val;
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err != 0 || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	int rc = EINVAL;
++	if (val >= 0 && val <= 0x7ff) {
++		rc = star_dsi_set_brightness((unsigned)val, 0);
++		if (rc == 0) {
++			__atomic_store_n(&star_dsi_active_dbv, (unsigned)val, __ATOMIC_RELAXED);
++		}
++	} else if (val >= 10000 && val <= 10000 + 0x7ff) {
++		rc = star_dsi_set_brightness((unsigned)(val - 10000), 1);
++	} else if (val == 20028) {
++		rc = star_dsi_dcs_short0(0x28, 1);
++	} else if (val == 20029) {
++		rc = star_dsi_dcs_short0(0x29, 1);
++	} else if (val == 30028) {
++		rc = star_dsi_dcs_short0(0x28, 0);
++	} else if (val == 30029) {
++		rc = star_dsi_dcs_short0(0x29, 0);
++	} else if (val == 40001) {
++		rc = star_dsi_dcs_short1(0x53, 0x28, 0);
++	} else if (val == 40000) {
++		rc = star_dsi_dcs_short1(0x53, 0x20, 0);
++	}
++	star_dsi_last_val = val;
++	printf("STAR48 DSI val=%d rc=%d wait=%uus st=%#x->%#x ic=%#x ack=%#x\n",
++	    val, rc, star_dsi_last_wait_us, star_dsi_last_st_pre,
++	    star_dsi_last_st_post, star_dsi_last_int_post, star_dsi_last_ack);
++	return rc;
++}
++SYSCTL_PROC(_kern, OID_AUTO, star_dsi_bl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, star_dsi_bl_sysctl, "I", "SM8350 DSI0 DCS backlight/blank test");
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -207,6 +207,9 @@
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
++extern "C" int star_dsi_hw_set_level(unsigned level_4095, int is_linear);
++extern "C" int star_dsi_hw_set_power(int on);
++
+ /* Software brightness on the scaled star splash framebuffer.
+  * Keep alpha intact and never transform the source IOSurface. */
+ static inline uint32_t
+@@ -270,7 +273,7 @@
+ 	 * when these optional panel tables are absent. */
+ 	report(4095);
+ 	registerService();
+-	IOLog("STAR41 BL ready v41b software 0..4095\n");
++	IOLog("STAR48 BL ready hardware DSI0 DCS 0..4095 (fallback software)\n");
+ 	return true;
+ }
+ IOReturn AppleARMBacklight::setProperties(OSObject *props)
+@@ -297,13 +300,14 @@
+ 		unsigned max=i==1?(625u<<16):i==3?625000u:4095u;
+ 		if ((int32_t)raw<0) return kIOReturnBadArgument;
+ 		unsigned level=raw>=max?4095u:(unsigned)(((uint64_t)raw*4095u+max/2)/max);
+-		unsigned gain=star41_gain(level);
++		int hw_rc=star_dsi_hw_set_level(level,(i==1 || i==3)?1:0);
++		unsigned gain=(hw_rc==0)?256u:star41_gain(level);
+ 		IOLockLock(panel->fLock);
+ 		unsigned old=__atomic_exchange_n(&panel->fStarGain,gain,__ATOMIC_RELAXED);
+ 		if (old!=gain && panel->fStarFrame) panel->fDirty=true;
+ 		IOLockUnlock(panel->fLock);
+ 		report(level);
+-		if (n<=100 || !(n%100)) IOLog("STAR41 BL %s raw=%u gain=%u\n",keys[i],raw,gain);
++		if (n<=100 || !(n%100)) IOLog("STAR48 BL %s raw=%u level=%u hw_rc=%d gain=%u\n",keys[i],raw,level,hw_rc,gain);
+ 		return kIOReturnSuccess;
+ 	}
+ 	if (n<=24) {
+@@ -982,13 +986,18 @@
+ 				break;
+ 			}
+ 			IOLockLock(fFB->fLock);
++			bool changed = (off != fFB->fPowerOff);
+ 			if (off != fFB->fPowerOff) {
+ 				fFB->fPowerOff = off;
+ 				fFB->fFadeStep = 0;
+ 				fFB->fDirty = true;     /* on: redraw the latest frame */
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+-			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
++			int hw_rc = 0;
++			if (changed) {
++				hw_rc = star_dsi_hw_set_power(off ? 0 : 1);
++			}
++			IOLog("SWEET FB: display %s (hw_rc=%d)\n", off ? "off" : "on", hw_rc);
+ 		}
+ 		break;
+ 	case kSweetFBSwapWait:
