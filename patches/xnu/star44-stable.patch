@@ -1,0 +1,15 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -288,6 +288,12 @@
+ 		OSNumber *num=OSDynamicCast(OSNumber,o);
+ 		if (!num) continue;
+ 		uint32_t raw=num->unsigned32BitValue();
++		/* iOS sends a zero nits placeholder during discovery, after
++		 * brightness has been restored. Power-off has a separate path. */
++		if ((i==1 || i==3) && !raw) {
++			if (n<=24) IOLog("STAR44 ignore zero nits gain=%u\n",__atomic_load_n(&panel->fStarGain,__ATOMIC_RELAXED));
++			continue;
++		}
+ 		unsigned max=i==1?(625u<<16):i==3?625000u:4095u;
+ 		if ((int32_t)raw<0) return kIOReturnBadArgument;
+ 		unsigned level=raw>=max?4095u:(unsigned)(((uint64_t)raw*4095u+max/2)/max);

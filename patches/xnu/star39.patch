@@ -1,0 +1,223 @@
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -159,6 +159,108 @@
+ 	printf("STAR38 released=%u\n",(sp_rd(vote,16)&mask)==(old&mask));
+ }
+ 
++
++/* SM8350 QUP2 SE3. Only the BQ27Z561 read-only word commands below. */
++static void
++g39_wr(vm_offset_t m, unsigned off, unsigned v)
++{
++	*(volatile uint32_t *)(m+off)=v;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++static bool
++g39_word(vm_offset_t se, unsigned reg, uint16_t *out)
++{
++	if (reg!=8 && reg!=0x2c && reg!=0xc && reg!=6 && reg!=0xa && reg!=0x10 && reg!=0x12) return false;
++	if ((sp_rd(se,0x40)&0x1001) || sp_rd(se,0x800) || (sp_rd(se,0x804)&0x1ffffff)) return false;
++	for (unsigned r=0; r<2; ++r) {
++		g39_wr(se,0x618,0xffffffffu);
++		g39_wr(se,0x26c,r?0:1);
++		g39_wr(se,0x270,r?2:0);
++		g39_wr(se,0x600,((r+1)<<27)|(0x55u<<9)|(r?0:4));
++		if (!r) g39_wr(se,0x700,reg);
++		unsigned irq=0;
++		for (unsigned t=0;t<5000;t++) {
++			irq=sp_rd(se,0x610);
++			if (irq&0x3300363fu) break;
++			delay(1);
++		}
++		unsigned count=sp_rd(se,0x804)&0x1ffffffu;
++		if ((irq&0x3300363fu)!=1 || count!=r) {
++			printf("STAR39 failure reg=%#x phase=%u irq=%#x rx=%u tx=%#x status=%#x io=%#x\n",
++			    reg,r,irq,count,sp_rd(se,0x800),sp_rd(se,0x40),sp_rd(se,0x908));
++			if (sp_rd(se,0x40)&1) {
++				g39_wr(se,0x604,4);
++				for (unsigned t=0;t<1000 && (sp_rd(se,0x40)&1);t++) delay(1);
++			}
++			return false;
++		}
++		if (r) *out=(uint16_t)sp_rd(se,0x780);
++		g39_wr(se,0x618,irq);
++	}
++	return true;
++}
++int star39_sample(uint16_t *values);
++int
++star39_sample(uint16_t *values)
++{
++	static vm_offset_t se,pin,gcc,vote;
++	static bool stop;
++	static unsigned calls;
++	if (stop) return -1;
++	if (!se) {
++		pin=ml_io_map(0x0f148000,0x2000);
++		gcc=ml_io_map(0x11e000,4096);
++		vote=ml_io_map(0x152000,4096);
++		se=ml_io_map(0x88c000,4096);
++	}
++	if (!pin || !gcc || !vote || !se) return -2;
++	unsigned old=sp_rd(vote,16),add=0x86&~old;
++	if (old==0xffffffffu) return -3;
++	if (add) star38_vote(vote,old|0x86);
++	int result=-4;
++	unsigned m=sp_rd(gcc,4),s=sp_rd(gcc,8),clk=sp_rd(gcc,0x39c);
++	if ((sp_rd(vote,16)&0x86)!=0x86 || m==0xffffffffu || s==0xffffffffu ||
++	    ((m>>31)&&!(m&2)) || ((s>>31)&&!(s&2)) || (clk>>31) || sp_rd(gcc,0x3a4)!=0x100000) goto release;
++	result=-5;
++	if (sp_rd(se,0x68)!=0x303 || (sp_rd(se,0x40)&0x1001) || sp_rd(se,0x258) ||
++	    sp_rd(se,0x800) || (sp_rd(se,0x804)&0x1ffffff)) goto release;
++	unsigned p=sp_rd(pin,0),q=sp_rd(pin,4096);
++	result=-6;
++	if ((p!=1 && p!=4) || (q!=1 && q!=4)) goto release;
++	const unsigned regs[]={0xe18,0xe1c,0x644,0x614,0x28,0xe30,0x24,0x20,0x7c,0x48,0x278,
++	    0x254,0x260,0x264,0x284,0x288,0x80c,0x810,0x814,0x26c,0x270};
++	const unsigned cfg[]={0,0,0,0,sp_rd(se,0x28)|127,sp_rd(se,0xe30)|15,127,1,0,0x71,
++	    (10u<<20)|(11u<<10)|26,0,0x7f8fe,0xffefe,0x7f8fe,0xffefe,0,0,1,0,0};
++	unsigned save[sizeof(regs)/sizeof(regs[0])];
++	for (unsigned k=0;k<sizeof(save)/sizeof(save[0]);k++) {
++		save[k]=sp_rd(se,regs[k]);
++		g39_wr(se,regs[k],cfg[k]);
++	}
++	g39_wr(se,0x614,0x3f00363fu);
++	g39_wr(pin,0,4); g39_wr(pin,4096,4);
++	delay(250);
++	unsigned io=sp_rd(se,0x908);
++	if (++calls<=3) printf("STAR39 bus=%#x cfg=%#x/%#x pack=%#x hw=%#x/%#x\n",
++	    io,sp_rd(pin,0),sp_rd(pin,4096),sp_rd(se,0x284),sp_rd(se,0xe24),sp_rd(se,0xe28));
++	result=-7;
++	if ((io&3)==3 && sp_rd(pin,0)==4 && sp_rd(pin,4096)==4 && sp_rd(se,0x284)==0x7f8fe) {
++		const unsigned cmd[]={8,0x2c,0xc,6,0xa,0x10,0x12};
++		result=0;
++		for (unsigned i=0;i<7;i++) {
++			if (!g39_word(se,cmd[i],values+i)) { result=-8; break; }
++			delay(100);
++		}
++	}
++	if (result) stop=true;
++	if (sp_rd(se,0x40)&1) { stop=true; return -9; }
++	g39_wr(pin,0,p); g39_wr(pin,4096,q);
++	g39_wr(se,0x618,sp_rd(se,0x610));
++	for (unsigned k=sizeof(save)/sizeof(save[0]);k>0;k--) g39_wr(se,regs[k-1],save[k-1]);
++release:
++	if (add) star38_vote(vote,sp_rd(vote,16)&~add);
++	return result;
++}
++
+ void star36_glink(void);
+ void
+ star36_glink(void)
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -18,6 +18,7 @@
+ 
+ extern "C" void star35_wall_report(void);
+ extern "C" void star36_glink(void);
++extern "C" int star39_sample(uint16_t *);
+ 
+ /* The two BCL monitors in star-live.dts. Passive snapshot only, no conversion
+  * request, no configuration writes. Do not infer charge state from USB. */
+@@ -49,7 +50,7 @@
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+ 	bool fTimerAdded, fRunning, fReal;
+-	unsigned fStarSample;
++	unsigned fStarSample, fStarPct, fStarValid, fStarTemp, fStarFCC;
+ 	int fLastMode;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+@@ -94,7 +95,7 @@
+ 			return false;
+ 		}
+ 	}
+-	fStarSample = 0;
++	fStarSample = fStarPct = fStarValid = fStarTemp = fStarFCC = 0;
+ 	fLastMode = -1;
+ 	return true;
+ }
+@@ -126,10 +127,12 @@
+     bool capable, bool charging, bool full, bool measured, bool currentValid)
+ {
+ 	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
+-	const unsigned capacity = (5020u * percent + 50u) / 100u;
++	const bool gauge = measured && fStarValid >= 2;
++	const unsigned maximum = gauge ? fStarFCC : 5020u;
++	const unsigned capacity = (maximum * percent + 50u) / 100u;
+ 	setBatteryInstalled(true);
+ 	setCurrentCapacity(capacity);
+-	setMaxCapacity(5020);
++	setMaxCapacity(maximum);
+ 	setExternalConnected(external);
+ 	setExternalChargeCapable(capable);
+ 	setIsCharging(charging);
+@@ -143,15 +146,15 @@
+ 	putBool("FullyCharged", full);
+ 	putBool("AppleRawExternalConnected", external);
+ 	putNumber("AppleRawCurrentCapacity", capacity);
+-	putNumber("AppleRawMaxCapacity", 5020);
++	putNumber("AppleRawMaxCapacity", maximum);
+ 	putNumber("DesignCapacity", 5020);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+ 	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+-	putNumber("Temperature", 2500);
++	putNumber("Temperature", gauge ? fStarTemp : 2500);
+ 	putBool("SweetBatteryHardwareSampleValid", measured);
+ 	putBool("SweetBatteryCurrentValid", currentValid);
+-	putBool("SweetBatterySOCEstimated", measured);
+-	putBool("SweetBatteryTemperatureEstimated", true);
++	putBool("SweetBatterySOCEstimated", measured && !gauge);
++	putBool("SweetBatteryTemperatureEstimated", !gauge);
+ 	putBool("SweetBatteryFallback", !measured);
+ 	putNumber("SweetBatteryPercent", percent);
+ 
+@@ -161,7 +164,7 @@
+ 		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
+ 		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
+ 		    kIOBatteryFlagsKey};
+-		UInt32 values[] = {capacity, 5020, mv, (UInt32)ma, 0,
++		UInt32 values[] = {capacity, maximum, mv, (UInt32)ma, 0,
+ 		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
+ 		    (charging ? kIOBatteryCharge : 0))};
+ 		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+@@ -178,7 +181,7 @@
+ 	int mode = measured ? 1 : 0;
+ 	if (mode != fLastMode) {
+ 		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
+-		    measured ? "PM6150 / estimated SOC" : "static fallback",
++		    gauge ? "BQ27Z561" : measured ? "PM6150 / estimated SOC" : "static fallback",
+ 		    percent, mv, external, charging);
+ 		fLastMode = mode;
+ 	}
+@@ -276,8 +279,28 @@
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+ 		if (self->fStarSample) {
+-			star35_snapshot(self->fStarSample++);
+-			if (self->fStarSample <= 20) sender->setTimeoutMS(10000);
++			unsigned tick=self->fStarSample++;
++			if (tick<=6) star35_snapshot(tick);
++			uint16_t v[7]={0};
++			int ret=star39_sample(v);
++			unsigned mv=v[0],pct=v[1],temp=v[3],rm=v[5],fcc=v[6];
++			int ma=(int)(int16_t)v[2];
++			bool valid=!ret && mv>=2600 && mv<=4650 && pct<=100 && temp>=2500 && temp<=3500 &&
++			    fcc>=1500 && fcc<=6500 && rm<=fcc+100 && ma>=-15000 && ma<=15000 &&
++			    rm*100<=fcc*(pct+6) && fcc*pct<=rm*100+6*fcc;
++			if (!valid) self->fStarValid=0;
++			else if (!self->fStarValid || self->fStarPct>pct+3 || pct>self->fStarPct+3) self->fStarValid=1;
++			else self->fStarValid=2;
++			self->fStarPct=pct;
++			if (tick<=25) IOLog("STAR39 BQ ret=%d mv=%u pct=%u ma=%d temp=%u flags=%#x rm=%u fcc=%u valid=%u\n",
++			    ret,mv,pct,ma,temp,(unsigned)v[4],rm,fcc,self->fStarValid);
++			if (self->fStarValid==2) {
++				self->fStarFCC=fcc;
++				self->fStarTemp=temp>2731 ? temp*10-27315 : 0;
++				bool charging=ma>0;
++				self->publish(pct,mv,ma,charging,charging,charging,pct==100 && !charging,true,true);
++			}
++			if (ret!=-1 && ret!=-9) sender->setTimeoutMS(tick<8 ? 3000 : 10000);
+ 			return;
+ 		}
+ 		self->poll();

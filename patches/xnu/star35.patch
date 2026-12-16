@@ -1,0 +1,182 @@
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -88,10 +88,12 @@
+ {
+ 	/* Restrict access to the battery blocks; keys retain their own lanes. */
+ 	unsigned peripheral = addr >> 8;
+-	if (!sp_ready || !out || sid != 0 || addr > 0xffffu ||
++	bool star_bcl = (sid == 2 || sid == 3) &&
++	    (addr == 0x4746 || addr == 0x4776 || addr == 0x4786);
++	if (!sp_ready || !out || addr > 0xffffu || (!star_bcl && (sid != 0 ||
+ 	    (peripheral != 0x10 && peripheral != 0x11 && peripheral != 0x12 &&
+ 	    peripheral != 0x13 && peripheral != 0x48 &&
+-	    peripheral != 0x60 /* RTC_RW: read only, SweetPlatformExpert */)) {
++	    peripheral != 0x60 /* RTC_RW: read only, SweetPlatformExpert */)))) {
+ 		return -1;
+ 	}
+ 	IOLockLock(sp_lock);
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -162,6 +162,37 @@
+  *		lookup: ???
+  *		VNOP_READLINK:???
+  */
++/* Aggregate system wallpaper lookups, never record file names or user paths. */
++static unsigned star35_wp[9][2];
++void star35_wall_report(void);
++void
++star35_wall_report(void)
++{
++	for (unsigned i = 1; i < 9; i++) {
++		unsigned ok = __atomic_load_n(&star35_wp[i][0], __ATOMIC_RELAXED);
++		unsigned fail = __atomic_load_n(&star35_wp[i][1], __ATOMIC_RELAXED);
++		if (ok || fail) printf("STAR35 WALL kind=%u ok=%u err=%u\n", i, ok, fail);
++	}
++}
++static unsigned
++star35_wall_kind(const char *s)
++{
++	if (s[0] != '/') return 0;
++	if (strncmp(s, "/Library/Wallpaper/", 19) == 0) {
++		if (strnstr(s, "DefaultWallpapers", MAXPATHLEN)) return 1;
++		if (strnstr(s, "Solid_Black", MAXPATHLEN)) return 2;
++		if (strnstr(s, "7400.", MAXPATHLEN)) {
++			if (strnstr(s, ".HEIC", MAXPATHLEN)) return 3;
++			if (strnstr(s, "main.caml", MAXPATHLEN)) return 4;
++			return 5;
++		}
++		return 6;
++	}
++	if (strncmp(s, "/Applications/PosterBoard.app/", 30) == 0) return 7;
++	if (strncmp(s, "/Applications/PaperBoard.app/", 29) == 0) return 8;
++	return 0;
++}
++
+ int
+ namei(struct nameidata *ndp)
+ {
+@@ -181,6 +212,7 @@
+ #if CONFIG_VOLFS
+ 	int volfs_restarts = 0;
+ #endif
++	unsigned star35_kind = 0;
+ 	size_t bytes_copied = 0;
+ 	vnode_t rootdir_with_usecount = NULLVP;
+ 	vnode_t startdir_with_usecount = NULLVP;
+@@ -267,6 +299,7 @@
+ 		goto error_out;
+ 	}
+ 	assert(bytes_copied <= MAXPATHLEN);
++	star35_kind = star35_wall_kind(cnp->cn_pnbuf);
+ 	ndp->ni_pathlen = (u_int)bytes_copied;
+ 	bytes_copied = 0;
+ 
+@@ -493,6 +526,7 @@
+ 				}
+ 			}
+ 
++			if (star35_kind) __atomic_fetch_add(&star35_wp[star35_kind][0], 1, __ATOMIC_RELAXED);
+ 			return 0;
+ 		}
+ 
+@@ -600,6 +634,7 @@
+ 	}
+ 
+ 
++	if (star35_kind) __atomic_fetch_add(&star35_wp[star35_kind][1], 1, __ATOMIC_RELAXED);
+ 	return error;
+ }
+ 
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -16,6 +16,26 @@
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ 
++extern "C" void star35_wall_report(void);
++
++/* The two BCL monitors in star-live.dts. Passive snapshot only, no conversion
++ * request, no configuration writes. Do not infer charge state from USB. */
++static void star35_snapshot(unsigned sample)
++{
++	IOLog("STAR35 snapshot=%u battery=fallback\n", sample);
++	star35_wall_report();
++	for (unsigned sid = 2; sid <= 3; ++sid) {
++		uint8_t en = 0, v = 0, i = 0;
++		bool ready = sweet_spmi_read(sid, 0x4746, &en) == 0;
++		bool vok = ready && sweet_spmi_read(sid, 0x4776, &v) == 0;
++		bool iok = vok && sweet_spmi_read(sid, 0x4786, &i) == 0;
++		unsigned mv = (unsigned)v * 49827u / 1000u;
++		bool valid = vok && (en & 0x80) && v != 127 && mv >= 2800 && mv <= 4600;
++		IOLog("STAR35 BCL sid=%u read=%d%d%d en=%#x v=%u i=%d candidate_mv=%u\n",
++		    sid, ready, vok, iok, (unsigned)en, (unsigned)v, (int)(int8_t)i, valid ? mv : 0);
++	}
++}
++
+ class SweetBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(SweetBattery);
+ public:
+@@ -27,6 +47,7 @@
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+ 	bool fTimerAdded, fRunning, fReal;
++	unsigned fStarSample;
+ 	int fLastMode;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+@@ -71,6 +92,7 @@
+ 			return false;
+ 		}
+ 	}
++	fStarSample = 0;
+ 	fLastMode = -1;
+ 	return true;
+ }
+@@ -251,6 +273,11 @@
+ {
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
++		if (self->fStarSample) {
++			star35_snapshot(self->fStarSample++);
++			if (self->fStarSample <= 12) sender->setTimeoutMS(10000);
++			return;
++		}
+ 		self->poll();
+ 		sender->setTimeoutMS(30000);
+ 	}
+@@ -265,15 +292,19 @@
+ 	int real = 0;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+ 	fReal = real == 1 && sweet_spmi_init() == 0;
++	if (real == 35) {
++		(void)sweet_spmi_init();
++		fStarSample = 1;
++	}
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+-	if (fReal) {
++	if (fReal || fStarSample) {
+ 		fLoop = IOWorkLoop::workLoop();
+ 		fTimer = IOTimerEventSource::timerEventSource(this, &SweetBattery::timerFired);
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
+-			fTimer->setTimeoutMS(30000);
++			fTimer->setTimeoutMS(fStarSample ? 15000 : 30000);
+ 		} else {
+ 			fReal = false;
+ 			poll();
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -436,7 +436,10 @@
+ 		if (beat) {
+ 			sweet_fb_paint_beat(fb, count);
+ 		}
+-		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		/* Once black, reduce synthetic display wakeups from 60 to 15 Hz.
++		 * Keep regular notifications for the wake path and all fade frames. */
++		if (step == 6 && !beat) IOLog("STAR35 FB idle=15Hz\n");
++		sender->setTimeoutUS(step >= 6 && !beat ? 66667 : SWEET_FB_VSYNC_US);
+ 		return;
+ 	}
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;

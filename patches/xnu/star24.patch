@@ -1,0 +1,61 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -335,6 +335,46 @@
+ 	}
+ }
+ 
++// Only summarize the two screen sizes seen on star. Never retain a frame.
++static void
++star24_probe(AppleCLCD *fb, uint64_t tick)
++{
++	unsigned seen = 0;
++	for (uint32_t id = 1; id <= 32; ++id) {
++		SweetSurface *s = sweet_surface_copy(id);
++		if (!s) {
++			continue;
++		}
++		const uint32_t w = s->width, h = s->height;
++		if (s != fb->fSurface && ((w == 1125 && h == 2436) || (w == 1440 && h == 3200)) &&
++		    s->pixelFormat == SWEET_FB_FORMAT_BGRA && s->bytesPerElement == 4 &&
++		    !s->wrapped && s->memory && s->bytesPerRow >= 4 * w &&
++		    (uint64_t)s->offset + (uint64_t)(h - 1) * s->bytesPerRow + 4 * w <= s->memory->getLength()) {
++			IOBufferMemoryDescriptor *buf = OSDynamicCast(IOBufferMemoryDescriptor, s->memory);
++			const uintptr_t p = buf ? (uintptr_t)buf->getBytesNoCopy() : 0;
++			if (p) {
++				unsigned lit = 0, bright = 0;
++				for (unsigned row = 0; row < 64; ++row) {
++					const unsigned y = (2 * row + 1) * h / 128;
++					for (unsigned col = 0; col < 32; ++col) {
++						const unsigned x = (2 * col + 1) * w / 64;
++						uint32_t rgb;
++						memcpy(&rgb, (const void *)(p + s->offset + (uint64_t)y * s->bytesPerRow + 4 * x), 4);
++						lit += (rgb & 0xffffff) != 0;
++						bright += (rgb & 0xc0c0c0) != 0;
++					}
++				}
++				++seen;
++				IOLog("STAR24 tick=%llu id=%u %ux%u lit=%u/2048 bright=%u\n", tick, id, w, h, lit, bright);
++			}
++		}
++		s->release();
++	}
++	if (!seen) {
++		IOLog("STAR24 tick=%llu no eligible buffers\n", tick);
++	}
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+@@ -401,6 +441,11 @@
+ 	if (rec != NULL) {
+ 		fb->present(rec);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
++	}
++	static unsigned probes;
++	if (fb->fConsolePaused && probes < 20 && ((flush && probes < 4) || count % 120 == 0)) {
++		++probes;
++		star24_probe(fb, count);
+ 	}
+ 	if (beat) {
+ 		sweet_fb_paint_beat(fb, count);

@@ -1,0 +1,94 @@
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -87,13 +87,91 @@
+ 	}
+ 	return -9;
+ }
++static int
++star38_boot(vm_offset_t base)
++{
++	const unsigned end = 0x1ff000u;
++	if (sp_rd(base,end) != 0x434f5424u || sp_rd(base,end+4) != 1) return -1;
++	unsigned n = sp_rd(base,end+8);
++	if (!n || n > (4096u-32u)/48u) return -2;
++	for (unsigned k=0; k<n; ++k) {
++		unsigned ent=end+32+k*48;
++		unsigned hosts=sp_rd(base,ent+12);
++		if (hosts != 0xfffefffeu) continue;
++		unsigned off=sp_rd(base,ent), size=sp_rd(base,ent+4);
++		if ((off&3) || !off || off>=end || size<32 || size>end-off) return -3;
++		if (sp_rd(base,off)!=0x54525024u || sp_rd(base,off+4)!=hosts ||
++		    sp_rd(base,off+8)!=size) return -4;
++		unsigned limit=sp_rd(base,off+12);
++		if (limit<32 || limit>size || (limit&3)) return -5;
++		unsigned found=0, pos=32;
++		for (unsigned i=0; pos<limit && i<1024; ++i) {
++			if (limit-pos<16) return -6;
++			unsigned h=sp_rd(base,off+pos), len=sp_rd(base,off+pos+4);
++			unsigned pad=sp_rd(base,off+pos+8)>>16;
++			if ((h&65535)!=0xa5a5u || !len || ((pad|len)&3) ||
++			    pad>limit-pos-16 || len>limit-pos-16-pad) return -7;
++			unsigned item=h>>16;
++			if (item==81 && len==32) {
++				unsigned d=off+pos+16+pad;
++				printf("STAR38 BOOT sbl_mv=%d sbl_soc=%d entry_mv=%d entry_soc=%d exit_mv=%d exit_soc=%d\n",
++				    (int)sp_rd(base,d+4),(int)sp_rd(base,d+8),(int)sp_rd(base,d+12),
++				    (int)sp_rd(base,d+16),(int)sp_rd(base,d+20),(int)sp_rd(base,d+24));
++				found=1;
++			}
++			pos+=16+len+pad;
++		}
++		if (pos!=limit || limit!=sp_rd(base,off+12)) return -8;
++		return (int)found;
++	}
++	return -9;
++}
++
++static void
++star38_vote(vm_offset_t vote, unsigned v)
++{
++	*(volatile uint32_t *)(vote + 0x10) = v;
++	__asm__ volatile("dsb osh" ::: "memory");
++	delay(250);
++}
++static void
++star38_probe(void)
++{
++	vm_offset_t pin=ml_io_map(0x0f148000u,0x2000);
++	vm_offset_t gcc=ml_io_map(0x11e000u,0x1000);
++	vm_offset_t vote=ml_io_map(0x152000u,0x1000);
++	vm_offset_t se=ml_io_map(0x88c000u,0x1000);
++	if (!pin || !gcc || !vote || !se) return;
++	printf("STAR38 PIN 72=%#x/%#x 73=%#x/%#x\n",sp_rd(pin,0),sp_rd(pin,4),sp_rd(pin,4096),sp_rd(pin,4100));
++	unsigned mask=0x86,old=sp_rd(vote,16),add=mask & ~old;
++	if (old==0xffffffffu) return;
++	if (add) star38_vote(vote,old|mask);
++	unsigned m=sp_rd(gcc,4),s=sp_rd(gcc,8),clk=sp_rd(gcc,0x39c);
++	unsigned v=sp_rd(vote,16);
++	printf("STAR38 QUP vote=%#x add=%#x m=%#x s=%#x clk=%#x rcg=%#x\n",v,add,m,s,clk,sp_rd(gcc,0x3a4));
++	if (v!=0xffffffffu && (v&mask)==mask && m!=0xffffffffu && s!=0xffffffffu &&
++	    (!(m>>31)||(m&2)) && (!(s>>31)||(s&2)) && !(clk>>31)) {
++		printf("STAR38 SE17 fw=%#x status=%#x clk=%#x mode=%#x io=%#x cfg=%#x irq=%#x rx=%#x tx=%#x\n",
++		    sp_rd(se,0x68),sp_rd(se,0x40),sp_rd(se,0x48),sp_rd(se,0x258),sp_rd(se,0x908),
++		    sp_rd(se,0x278),sp_rd(se,0x610),sp_rd(se,0x804),sp_rd(se,0x800));
++	}
++	if (add) star38_vote(vote,sp_rd(vote,16)&~add);
++	printf("STAR38 released=%u\n",(sp_rd(vote,16)&mask)==(old&mask));
++}
++
+ void star36_glink(void);
+ void
+ star36_glink(void)
+ {
+ 	static vm_offset_t base;
++	static bool once;
+ 	if (!base) base=ml_io_map(0x80900000u,0x200000u);
+ 	printf("STAR36 ADSP glink_mask=%d\n",base ? star36_adsp(base) : -10);
++	if (!once && base) {
++		once=true;
++		printf("STAR38 boot_item=%d\n",star38_boot(base));
++		star38_probe();
++	}
+ }
+ 
+ int

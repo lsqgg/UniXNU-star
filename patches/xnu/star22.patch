@@ -1,0 +1,93 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -500,7 +500,9 @@
+ 			continue;
+ 		}
+ 		SweetSurface *s = sweet_surface_copy(id);
+-		if (sweet_fb_swaps_logged < 16) {
++		const bool trace = sweet_fb_swaps_logged < 16;
++		const uint32_t seq = get32(rec, 0x50);
++		if (trace) {
+ 			sweet_fb_swaps_logged++;
+ 			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
+ 			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
+@@ -508,6 +510,10 @@
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
+ 		if (s == NULL || s == fSurface) {
++			if (trace) {
++				IOLog("STAR22 FB swap=%u layer=%u skip=%s\n", seq, layer,
++				    s == NULL ? "missing" : "panel-alias");
++			}
+ 			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
+@@ -550,15 +556,63 @@
+ 		}
+ 		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
+ 		    (uint64_t)(sx + w) * 4;
+-		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
+-		    s->memory == NULL || last > s->memory->getLength()) {
+-			src = 0;
+-		}
+-		if (src != 0 && bpe == 4) {
++		const char *reason = NULL;
++		if (w <= 0 || h <= 0) {
++			reason = "clipped";
++		} else if (s->elementWidth != 1 || s->elementHeight != 1) {
++			reason = "geometry";
++		} else if (s->memory == NULL) {
++			reason = "no-memory";
++		} else if (last > s->memory->getLength()) {
++			reason = "bounds";
++		} else if (src == 0) {
++			reason = "no-map";
++		} else if (bpe != 4) {
++			reason = "bpe";
++		}
++		if (reason != NULL) {
++			if (trace) {
++				IOLog("STAR22 FB swap=%u layer=%u skip=%s rect=%dx%d elem=%ux%u bpe=%u\n",
++				    seq, layer, reason, w, h, (unsigned)s->elementWidth, (unsigned)s->elementHeight, bpe);
++			}
++		} else {
++			// A bounded RGB summary only. Ignore alpha, row padding and the heartbeat.
++			uint32_t n = 0, lit[3] = {}, hash[3] = {};
++			auto sample = [&](unsigned phase) {
++				const int32_t visible = (int32_t)fHeight - SWEET_FB_BEAT_ROWS - dy;
++				const int32_t rows = h < visible ? h : visible;
++				const int32_t ny = rows < 32 ? rows : 32;
++				const int32_t nx = w < 16 ? w : 16;
++				for (int32_t j = 0; j < ny; j++) {
++					uint32_t y = (uint64_t)(2 * j + 1) * rows / (2 * ny);
++					for (int32_t i = 0; i < nx; i++) {
++						uint32_t x = (uint64_t)(2 * i + 1) * w / (2 * nx);
++						const uintptr_t p = phase == 0 ?
++						    src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)(sx + x) * 4 :
++						    fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)(dx + x) * 4;
++						uint32_t rgb;
++						memcpy(&rgb, (const void *)p, sizeof(rgb));
++						rgb &= 0x00ffffff;
++						n += phase == 0;
++						lit[phase] += rgb != 0;
++						hash[phase] = ((hash[phase] << 5) | (hash[phase] >> 27)) ^ rgb;
++					}
++				}
++			};
++			if (trace) {
++				sample(0);
++				sample(1);
++			}
+ 			for (int32_t y = 0; y < h; y++) {
+ 				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
++			}
++			if (trace) {
++				sample(2);
++				IOLog("STAR22 FB swap=%u layer=%u rows=%d n=%u src=%u before=%u after=%u equal=%u\n",
++				    seq, layer, h, n, lit[0], lit[1], lit[2],
++				    (unsigned)(n && hash[0] == hash[2] && lit[0] == lit[2]));
+ 			}
+ 		}
+ 		s->release();

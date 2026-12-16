@@ -1,0 +1,264 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -35,6 +35,8 @@
+  * the first swap on (it still reaches the persistent log; panics draw).
+  */
+ #include "SweetSurface.h"
++#include <libkern/c++/OSCollectionIterator.h>
++#include <libkern/c++/OSNumber.h>
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ 
+@@ -165,6 +167,8 @@
+ 	uint64_t      fPhys;
+ 	uint32_t      fWidth, fHeight, fRowBytes;
+ 	bool          fStarScale;
++	unsigned fStarGain;
++	bool fStarFrame;
+ 	uint16_t      fStarX[1440];
+ 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+@@ -203,6 +207,114 @@
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
++/* Software brightness on the scaled star splash framebuffer.
++ * Keep alpha intact and never transform the source IOSurface. */
++static inline uint32_t
++star41_pixel(uint32_t v, unsigned gain)
++{
++	uint32_t rb=(((v&0x00ff00ffu)*gain+0x00800080u)>>8)&0x00ff00ffu;
++	uint32_t g=(((v&0x0000ff00u)*gain+0x00008000u)>>8)&0x0000ff00u;
++	return (v&0xff000000u)|rb|g;
++}
++static unsigned
++star41_gain(unsigned level)
++{
++	return 48u+(208u*(level>4095?4095:level)+2047u)/4095u;
++}
++
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++	AppleCLCD *panel;
++	unsigned requests;
++	void report(unsigned level);
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *props) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(AppleARMBacklight,IOService);
++
++static void star41_put(OSDictionary *d,const char *key,unsigned v)
++{
++	OSNumber *n=OSNumber::withNumber(v,32);
++	if (n) { d->setObject(key,n); n->release(); }
++}
++void AppleARMBacklight::report(unsigned level)
++{
++	OSDictionary *d=OSDictionary::withCapacity(2);
++	if (!d) return;
++	for(unsigned k=0;k<2;++k) {
++		OSDictionary *r=OSDictionary::withCapacity(3);
++		if (!r) continue;
++		star41_put(r,"min",k?1000:0);
++		star41_put(r,"max",k?625000:4095);
++		star41_put(r,"value",k?1000+level*624000/4095:level);
++		d->setObject(k?"BrightnessMilliNits":"brightness",r);
++		r->release();
++	}
++	setProperty("IODisplayParameters",d);
++	d->release();
++	setProperty("backlight-level",(uint64_t)level,32);
++	setProperty("brightness",(uint64_t)level,32);
++	setProperty("brightness-nits",(uint64_t)(65536u+((uint64_t)level*624*65536/4095)),32);
++}
++bool AppleARMBacklight::start(IOService *provider)
++{
++	if (!IOService::start(provider)) return false;
++	panel=OSDynamicCast(AppleCLCD,provider);
++	if (!panel) return false;
++	requests=0;
++	setName("AppleARMBacklight");
++	setProperty("backlight-control",true);
++	setProperty("external",false);
++	/* No measured calibration. CoreBrightness uses its defaults only
++	 * when these optional panel tables are absent. */
++	report(4095);
++	registerService();
++	IOLog("STAR41 BL ready v41b software 0..4095\n");
++	return true;
++}
++IOReturn AppleARMBacklight::setProperties(OSObject *props)
++{
++	OSDictionary *d=OSDynamicCast(OSDictionary,props);
++	if (!d || !panel) return kIOReturnBadArgument;
++	OSDictionary *params=OSDynamicCast(OSDictionary,d->getObject("IODisplayParameters"));
++	if (!params) params=d;
++	const char *keys[]={"brightness","brightness-nits","backlight-level","BrightnessMilliNits","Brightness"};
++	unsigned n=__atomic_add_fetch(&requests,1u,__ATOMIC_RELAXED);
++	for(unsigned i=0;i<5;++i) {
++		OSObject *o=params->getObject(keys[i]);
++		OSDictionary *nested=OSDynamicCast(OSDictionary,o);
++		if (nested) o=nested->getObject("value");
++		OSNumber *num=OSDynamicCast(OSNumber,o);
++		if (!num) continue;
++		uint32_t raw=num->unsigned32BitValue();
++		unsigned max=i==1?(625u<<16):i==3?625000u:4095u;
++		if ((int32_t)raw<0) return kIOReturnBadArgument;
++		unsigned level=raw>=max?4095u:(unsigned)(((uint64_t)raw*4095u+max/2)/max);
++		unsigned gain=star41_gain(level);
++		IOLockLock(panel->fLock);
++		unsigned old=__atomic_exchange_n(&panel->fStarGain,gain,__ATOMIC_RELAXED);
++		if (old!=gain && panel->fStarFrame) panel->fDirty=true;
++		IOLockUnlock(panel->fLock);
++		report(level);
++		if (n<=100 || !(n%100)) IOLog("STAR41 BL %s raw=%u gain=%u\n",keys[i],raw,gain);
++		return kIOReturnSuccess;
++	}
++	if (n<=24) {
++		OSCollectionIterator *it=OSCollectionIterator::withCollection(d);
++		if (it) {
++			OSObject *obj;
++			while ((obj=it->getNextObject())) {
++				OSString *key=OSDynamicCast(OSString,obj);
++				if (key) IOLog("STAR41 BL other=%.60s\n",key->getCStringNoCopy());
++			}
++			it->release();
++		}
++	}
++	return kIOReturnSuccess;
++}
++
++
+ class IOMobileFramebufferUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
+ 
+@@ -255,6 +367,8 @@
+ 	}
+ 	fOffX = ((int32_t)fLogicalW - (int32_t)fWidth) / 2;
+ 	fOffY = sweet_fb_offy(fLogicalH, fHeight);
++	fStarGain=256;
++	fStarFrame=false;
+ 	fStarScale = starPanel && !native;
+ 	if (fStarScale) {
+ 		fOffX = fOffY = 0;
+@@ -285,6 +399,11 @@
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
++	if (fStarScale) {
++		AppleARMBacklight *bl=OSTypeAlloc(AppleARMBacklight);
++		if (bl && bl->init() && bl->attach(this) && !bl->start(this)) bl->detach(this);
++		OSSafeReleaseNULL(bl);
++	}
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	registerService();
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+@@ -508,6 +627,7 @@
+ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	IOLockLock(fLock);
++	fStarFrame=true;
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
+@@ -519,6 +639,7 @@
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
++	const unsigned gain=__atomic_load_n(&fStarGain,__ATOMIC_RELAXED);
+ 	uint32_t mask = get32(rec, 0x104);
+ 
+ 	static int console_only = -1;
+@@ -693,8 +814,10 @@
+ 					const uint32_t *in = (const uint32_t *)(src + s->offset +
+ 					    (uint64_t)(sy + iy - dy) * s->bytesPerRow);
+ 					uint32_t *out = (uint32_t *)(fPixels + (uint64_t)py * fRowBytes);
+-					for (uint32_t px = left; px < right; ++px) {
+-						out[px] = in[sx + fStarX[px] - dx];
++					if (gain==256) {
++						for (uint32_t px=left;px<right;++px) out[px]=in[sx+fStarX[px]-dx];
++					} else {
++						for (uint32_t px=left;px<right;++px) out[px]=star41_pixel(in[sx+fStarX[px]-dx],gain);
+ 					}
+ 				}
+ 			} else for (int32_t y = 0; y < h; y++) {
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -44,7 +44,7 @@
+  * request, no configuration writes. Do not infer charge state from USB. */
+ static void star35_snapshot(unsigned sample)
+ {
+-	IOLog("STAR35 snapshot=%u battery=fallback\n", sample);
++	IOLog("STAR35 snapshot=%u BCL diagnostic\n", sample);
+ 	star35_wall_report();
+ 	if (sample == 2 || sample == 6) star36_glink();
+ 	for (unsigned sid = 2; sid <= 3; ++sid) {
+@@ -70,6 +70,7 @@
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+ 	bool fTimerAdded, fRunning, fReal;
++	unsigned fStarLastMode;
+ 	unsigned fStarSample, fStarPct, fStarValid, fStarFCC, fStarRM, fStarMiss;
+ 	int fStarTemp;
+ 	int fLastMode;
+@@ -116,6 +117,7 @@
+ 			return false;
+ 		}
+ 	}
++	fStarLastMode=0xffffffffu;
+ 	fStarRM = fStarMiss = 0;
+ 	fStarSample = fStarPct = fStarValid = fStarTemp = fStarFCC = 0;
+ 	fLastMode = -1;
+@@ -325,11 +327,23 @@
+ 				self->putBool("StarGaugeStale", false);
+ 				self->putBool("StarUSBHost",host);
+ 				self->publish(pct,mv,ma,state.external,state.external,state.charging,state.full,true,true);
++				unsigned mode=(host?4u:0u)|(state.charging?2u:0u)|(state.full?1u:0u);
++				if (mode!=self->fStarLastMode || tick%60==0) {
++					IOLog("STAR41 POWER usb=%d charging=%d full=%d pct=%u mv=%u ma=%d rm=%u fcc=%u\n",
++					    host,state.charging,state.full,pct,mv,ma,rm,fcc);
++					self->fStarLastMode=mode;
++				}
+ 				if (tick<=40) IOLog("STAR40 report=%u usb=%d external=%d charging=%d full=%d pct=%u mv=%u ma=%d temp=%d\n",
+ 				    tick,host,state.external,state.charging,state.full,pct,mv,ma,self->fStarTemp);
+-			} else if (!valid && (++self->fStarMiss>=2 || ret==-9 || ret==-8 || ret==-7 || ret==-1)) {
++			} else if (!valid && (++self->fStarMiss>=2 || ret==-9 || ret==-1)) {
+ 				/* Keep the last level rather than inventing 100% after a bus error. */
+ 				self->putBool("StarGaugeStale",true);
++				self->putBool("StarUSBHost",host);
++				self->putNumber("InstantAmperage",0);
++				self->setAmperage(0);
++				if (self->fStarLastMode!=0xffffffffu)
++					IOLog("STAR41 POWER stale ret=%d miss=%u\n",ret,self->fStarMiss);
++				self->fStarLastMode=0xffffffffu;
+ 				self->putBool("SweetBatteryHardwareSampleValid",false);
+ 				self->putBool("SweetBatteryCurrentValid",false);
+ 				self->setIsCharging(false);
+@@ -339,7 +353,8 @@
+ 				self->putBool("AppleRawExternalConnected",host);
+ 				self->updateStatus();
+ 			}
+-			if (ret!=-1 && ret!=-9) sender->setTimeoutMS(tick<40 ? 3000 : 5000);
++			if (ret!=-1 && ret!=-9) sender->setTimeoutMS(valid ? (tick<40 ? 3000 : 5000) :
++			    (self->fStarMiss<3 ? 1500 : 15000));
+ 			return;
+ 		}
+ 		self->poll();
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -251,7 +251,13 @@
+ 			delay(100);
+ 		}
+ 	}
+-	if (result) stop=true;
++	/* Retry a transient idle-line check or completed address NACK only.
++	 * Leave a busy engine or a non-empty FIFO alone. */
++	if (result==-8) {
++		unsigned irq=sp_rd(se,0x610);
++		stop=!(irq&(1u<<10)) || (sp_rd(se,0x40)&0x1001) ||
++		    sp_rd(se,0x800) || (sp_rd(se,0x804)&0x1ffffff);
++	}
+ 	if (sp_rd(se,0x40)&1) { stop=true; return -9; }
+ 	g39_wr(pin,0,p); g39_wr(pin,4096,q);
+ 	g39_wr(se,0x618,sp_rd(se,0x610));

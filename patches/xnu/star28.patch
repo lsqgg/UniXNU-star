@@ -1,0 +1,54 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -999,12 +999,12 @@
+ star_touch_probe(__unused void *arg, __unused wait_result_t result)
+ {
+ 	touch_wait(25000);
+-	printf("STAR27 TS inspect\n");
++	printf("STAR28 TS inspect\n");
+ 	const unsigned pins[] = {22, 23, 48, 49, 50, 51, 132};
+ 	for (unsigned i = 0; i < sizeof(pins)/sizeof(pins[0]); i++) {
+ 		vm_offset_t pin = ml_io_map(0x0f100000u + 4096u * pins[i], 0x1000);
+ 		if (pin) {
+-			printf("STAR27 TS gpio%u cfg=%#x io=%#x\n", pins[i],
++			printf("STAR28 TS gpio%u cfg=%#x io=%#x\n", pins[i],
+ 			    touch_rd(pin, 0), touch_rd(pin, 4));
+ 		}
+ 	}
+@@ -1019,18 +1019,30 @@
+ 		uint32_t m = touch_rd(gcc, 0x004);
+ 		uint32_t s = touch_rd(gcc, 0x008);
+ 		uint32_t se = touch_rd(gcc, 0x39c);
+-		printf("STAR27 TS vote=%#x add=%#x m=%#x s=%#x se=%#x rcg=%#x\n",
++		printf("STAR28 TS vote=%#x add=%#x m=%#x s=%#x se=%#x rcg=%#x\n",
+ 		    touch_rd(vote, 8), add, m, s, se, touch_rd(gcc, 0x3a4));
+-		if ((touch_rd(vote, 8) & mask) == mask && !((m | s | se) & 0x80000000u)) {
++		/* SM8350 wrapper AHB branches may idle automatically (HWCG bit 1).
++		 * SE11 itself must be running. Only read status after the vote is confirmed. */
++		const bool ahb_m = !(m & 0x80000000u) || (m & 2u);
++		const bool ahb_s = !(s & 0x80000000u) || (s & 2u);
++		const uint32_t v = touch_rd(vote, 8);
++		if (v != 0xffffffffu && (v & mask) == mask && ahb_m && ahb_s &&
++		    m != 0xffffffffu && s != 0xffffffffu && !(se & 0x80000000u)) {
++			printf("STAR28 TS reading SE11\n");
+ 			uint32_t fw = touch_rd(base, SE_FW);
+-			printf("STAR27 TS protocol=%u fw=%#x status=%#x tx=%#x rx=%#x clk=%#x mode=%#x\n",
++			printf("STAR28 TS protocol=%u fw=%#x status=%#x tx=%#x rx=%#x clk=%#x mode=%#x\n",
+ 			    (fw >> 8) & 255u, fw, touch_rd(base, SE_STATUS), touch_rd(base, SE_HW_TX),
+ 			    touch_rd(base, SE_HW_RX), touch_rd(base, SE_MCLK), touch_rd(base, SE_DMA));
++			printf("STAR28 TS cfg=%#x irq=%#x rxcount=%#x txcount=%#x\n",
++			    touch_rd(base, 0x28), touch_rd(base, SE_IRQ),
++			    touch_rd(base, SE_RX_COUNT), touch_rd(base, SE_TX_COUNT));
++		} else {
++			printf("STAR28 TS clock check failed, SE11 skipped\n");
+ 		}
+ 		if (add) touch_wr(vote, 8, touch_rd(vote, 8) & ~add);
+-		printf("STAR27 TS released=%u\n", (touch_rd(vote, 8) & mask) == (old & mask) ? 1u : 0u);
+-	}
+-	printf("STAR27 TS probe done\n");
++		printf("STAR28 TS released=%u\n", (touch_rd(vote, 8) & mask) == (old & mask) ? 1u : 0u);
++	}
++	printf("STAR28 TS probe done\n");
+ 	(void)thread_terminate(current_thread());
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }

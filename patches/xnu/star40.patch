@@ -1,0 +1,176 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -243,6 +243,16 @@
+ 	return usb_rd(ud.dwc, off);
+ }
+ 
++/* A configured ECM connection can power the phone even when the gauge
++ * reports zero net current. Do not use the PHY VBUS override as a sensor. */
++static unsigned star40_host;
++int star40_host_present(void);
++int
++star40_host_present(void)
++{
++	return __atomic_load_n(&star40_host,__ATOMIC_RELAXED) != 0;
++}
++
+ static void
+ ud_sync(uint32_t off, uint32_t len)
+ {
+@@ -438,6 +448,7 @@
+ 		dwc_wr(DCFG, dcfg | ((uint32_t)(value & 0x7f) << 3));
+ 		printf("SWEET USB: address %u\n", value & 0x7f);
+ 	} else if (req == 9) {          /* SET_CONFIGURATION */
++		__atomic_store_n(&star40_host,value==1,__ATOMIC_RELAXED);
+ 		if (value == 1) {
+ 			ud_configure();
+ 		}
+@@ -702,6 +713,7 @@
+ 	if (ev & 1) {                   /* device event */
+ 		uint32_t type = (ev >> 8) & 0xf;
+ 		if (type == 1) {        /* USB reset */
++			__atomic_store_n(&star40_host,0,__ATOMIC_RELAXED);
+ 			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
+ 			printf("SWEET USB: bus reset\n");
+ 		} else if (type == 2) { /* connect done */
+@@ -713,6 +725,7 @@
+ 			    (1u << 8) | (1u << 10) | (1u << 25), 0);
+ 			printf("SWEET USB: connected, speed %u\n", speed);
+ 		} else if (type == 0) {
++			__atomic_store_n(&star40_host,0,__ATOMIC_RELAXED);
+ 			printf("SWEET USB: disconnect\n");
+ 		}
+ 		return;
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -18,6 +18,26 @@
+ 
+ extern "C" void star35_wall_report(void);
+ extern "C" void star36_glink(void);
++extern "C" int star40_host_present(void);
++struct Star40Power {
++	bool valid, external, charging, full;
++};
++static Star40Power
++star40_decode(int ret,const uint16_t *v,bool host)
++{
++	unsigned mv=v[0],pct=v[1],temp=v[3],rm=v[5],fcc=v[6];
++	int ma=(int)(int16_t)v[2];
++	Star40Power p={false,false,false,false};
++	p.valid=!ret && (v[4]&0x80) && mv>=2600 && mv<=4650 && pct<=100 &&
++	    temp>=2300 && temp<=3600 && fcc>=1500 && fcc<=6500 && rm<=fcc+100 &&
++	    ma>=-15000 && ma<=15000 && rm*100<=fcc*(pct+6) && fcc*pct<=rm*100+6*fcc;
++	if (!p.valid) return p;
++	p.charging=ma>0 && !(v[4]&0x40);
++	p.external=host || p.charging;
++	p.full=(v[4]&0x20)!=0 && pct>=99 && !p.charging;
++	return p;
++}
++
+ extern "C" int star39_sample(uint16_t *);
+ 
+ /* The two BCL monitors in star-live.dts. Passive snapshot only, no conversion
+@@ -50,7 +70,8 @@
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+ 	bool fTimerAdded, fRunning, fReal;
+-	unsigned fStarSample, fStarPct, fStarValid, fStarTemp, fStarFCC;
++	unsigned fStarSample, fStarPct, fStarValid, fStarFCC, fStarRM, fStarMiss;
++	int fStarTemp;
+ 	int fLastMode;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+@@ -95,6 +116,7 @@
+ 			return false;
+ 		}
+ 	}
++	fStarRM = fStarMiss = 0;
+ 	fStarSample = fStarPct = fStarValid = fStarTemp = fStarFCC = 0;
+ 	fLastMode = -1;
+ 	return true;
+@@ -126,7 +148,7 @@
+ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+     bool capable, bool charging, bool full, bool measured, bool currentValid)
+ {
+-	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
++	/* Maintain consistent mAh units. Raw capacity is the measured RM. */
+ 	const bool gauge = measured && fStarValid >= 2;
+ 	const unsigned maximum = gauge ? fStarFCC : 5020u;
+ 	const unsigned capacity = (maximum * percent + 50u) / 100u;
+@@ -145,12 +167,12 @@
+ 	setCycleCount(0);     /* Placeholder: cycle learning is not implemented. */
+ 	putBool("FullyCharged", full);
+ 	putBool("AppleRawExternalConnected", external);
+-	putNumber("AppleRawCurrentCapacity", capacity);
++	putNumber("AppleRawCurrentCapacity", gauge ? fStarRM : capacity);
+ 	putNumber("AppleRawMaxCapacity", maximum);
+ 	putNumber("DesignCapacity", 5020);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+-	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+-	putNumber("Temperature", gauge ? fStarTemp : 2500);
++	/* Temperature in hundredths of a degree C. */
++	putNumber("Temperature", gauge ? (UInt32)fStarTemp : 2500);
+ 	putBool("SweetBatteryHardwareSampleValid", measured);
+ 	putBool("SweetBatteryCurrentValid", currentValid);
+ 	putBool("SweetBatterySOCEstimated", measured && !gauge);
+@@ -248,7 +270,8 @@
+ 	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
+ 	valid = valid && mv >= 2800 && mv <= 4600;
+ 	if (!valid) {
+-		publish(100, 4200, 0, true, true, false, true, false, false);
++		bool host=fStarSample ? star40_host_present()!=0 : true;
++		publish(100, 4200, 0, host, host, false, !fStarSample, false, false);
+ 		return;
+ 	}
+ 	bool external = (usb & 0x10u) != 0;
+@@ -280,14 +303,14 @@
+ 	if (self && self->fRunning) {
+ 		if (self->fStarSample) {
+ 			unsigned tick=self->fStarSample++;
+-			if (tick<=6) star35_snapshot(tick);
++			if (tick==2) star35_snapshot(tick);
+ 			uint16_t v[7]={0};
+ 			int ret=star39_sample(v);
+ 			unsigned mv=v[0],pct=v[1],temp=v[3],rm=v[5],fcc=v[6];
+ 			int ma=(int)(int16_t)v[2];
+-			bool valid=!ret && mv>=2600 && mv<=4650 && pct<=100 && temp>=2500 && temp<=3500 &&
+-			    fcc>=1500 && fcc<=6500 && rm<=fcc+100 && ma>=-15000 && ma<=15000 &&
+-			    rm*100<=fcc*(pct+6) && fcc*pct<=rm*100+6*fcc;
++			bool host=star40_host_present()!=0;
++			Star40Power state=star40_decode(ret,v,host);
++			bool valid=state.valid;
+ 			if (!valid) self->fStarValid=0;
+ 			else if (!self->fStarValid || self->fStarPct>pct+3 || pct>self->fStarPct+3) self->fStarValid=1;
+ 			else self->fStarValid=2;
+@@ -296,11 +319,27 @@
+ 			    ret,mv,pct,ma,temp,(unsigned)v[4],rm,fcc,self->fStarValid);
+ 			if (self->fStarValid==2) {
+ 				self->fStarFCC=fcc;
+-				self->fStarTemp=temp>2731 ? temp*10-27315 : 0;
+-				bool charging=ma>0;
+-				self->publish(pct,mv,ma,charging,charging,charging,pct==100 && !charging,true,true);
++				self->fStarTemp=(int)temp*10-27315;
++				self->fStarRM=rm;
++				self->fStarMiss=0;
++				self->putBool("StarGaugeStale", false);
++				self->putBool("StarUSBHost",host);
++				self->publish(pct,mv,ma,state.external,state.external,state.charging,state.full,true,true);
++				if (tick<=40) IOLog("STAR40 report=%u usb=%d external=%d charging=%d full=%d pct=%u mv=%u ma=%d temp=%d\n",
++				    tick,host,state.external,state.charging,state.full,pct,mv,ma,self->fStarTemp);
++			} else if (!valid && (++self->fStarMiss>=2 || ret==-9 || ret==-8 || ret==-7 || ret==-1)) {
++				/* Keep the last level rather than inventing 100% after a bus error. */
++				self->putBool("StarGaugeStale",true);
++				self->putBool("SweetBatteryHardwareSampleValid",false);
++				self->putBool("SweetBatteryCurrentValid",false);
++				self->setIsCharging(false);
++				self->setExternalConnected(host);
++				self->setExternalChargeCapable(host);
++				self->putBool("FullyCharged",false);
++				self->putBool("AppleRawExternalConnected",host);
++				self->updateStatus();
+ 			}
+-			if (ret!=-1 && ret!=-9) sender->setTimeoutMS(tick<8 ? 3000 : 10000);
++			if (ret!=-1 && ret!=-9) sender->setTimeoutMS(tick<40 ? 3000 : 5000);
+ 			return;
+ 		}
+ 		self->poll();

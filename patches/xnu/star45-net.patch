@@ -1,0 +1,356 @@
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -18,6 +18,7 @@
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetAdreno.cpp                                 optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
++iokit/Kernel/arm/StarUSBEthernet.cpp                             optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+--- /dev/null
++++ b/iokit/Kernel/arm/StarUSBEthernet.cpp
+@@ -0,0 +1,198 @@
++/*
++ * StarUSBEthernet: minimal IOKit networking hierarchy for USB-ECM (en0).
++ *
++ * Exposes IOService:/IOResources/IONetworkStack (with IONetworkStackUserClient
++ * so configd's InterfaceNamer reaches *QUIET* immediately instead of timing out
++ * after 5 minutes) and an IOEthernetController -> IOEthernetInterface pair for
++ * en0 so SystemConfiguration / configd creates an Ethernet service, runs DHCP,
++ * installs the default route and DNS, and routes iOS apps over USB-ECM.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSNumber.h>
++#include <sys/proc.h>
++
++extern "C" void StarUSBEthernetStart(const char *interface, const uint8_t *address);
++
++class IONetworkStack : public IOService
++{
++	OSDeclareDefaultStructors(IONetworkStack);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(IONetworkStack, IOService);
++
++bool
++IONetworkStack::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "IONetworkStackUserClient");
++	setName("IONetworkStack");
++	registerService();
++	return true;
++}
++
++class IONetworkStackUserClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(IONetworkStackUserClient);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(IONetworkStackUserClient, IOUserClient);
++
++bool
++IONetworkStackUserClient::start(IOService *provider)
++{
++	char who[32] = "?";
++	if (!IOUserClient::start(provider)) {
++		return false;
++	}
++	proc_selfname(who, sizeof(who));
++	IOLog("STAR45 NET: IONetworkStack opened by %s (busy=%u)\n", who,
++	    (unsigned)IOService::getServiceRoot()->getBusyState());
++	return true;
++}
++
++IOReturn
++IONetworkStackUserClient::clientClose(void)
++{
++	if (!isInactive()) {
++		terminate();
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IONetworkStackUserClient::setProperties(OSObject *properties __unused)
++{
++	static unsigned said;
++	if (said++ < 4) {
++		IOLog("STAR45 NET: IONetworkStack naming request (pre-named)\n");
++	}
++	return kIOReturnUnsupported;
++}
++
++class IONetworkController : public IOService
++{
++	OSDeclareDefaultStructors(IONetworkController);
++};
++OSDefineMetaClassAndStructors(IONetworkController, IOService);
++
++class IOEthernetController : public IONetworkController
++{
++	OSDeclareDefaultStructors(IOEthernetController);
++};
++OSDefineMetaClassAndStructors(IOEthernetController, IONetworkController);
++
++class IONetworkInterface : public IOService
++{
++	OSDeclareDefaultStructors(IONetworkInterface);
++};
++OSDefineMetaClassAndStructors(IONetworkInterface, IOService);
++
++class IOEthernetInterface : public IONetworkInterface
++{
++	OSDeclareDefaultStructors(IOEthernetInterface);
++};
++OSDefineMetaClassAndStructors(IOEthernetInterface, IONetworkInterface);
++
++static IOService *
++star45_publish(IOService *service, IOService *provider, const char *name)
++{
++	if (service == NULL || !service->attach(provider)) {
++		OSSafeReleaseNULL(service);
++		return NULL;
++	}
++	service->setName(name);
++	if (!service->start(provider)) {
++		service->detach(provider);
++		service->release();
++		return NULL;
++	}
++	service->registerService();
++	return service;
++}
++
++void
++StarUSBEthernetStart(const char *interface, const uint8_t *address)
++{
++	static bool started;
++	if (started) {
++		return;
++	}
++	started = true;
++
++	IOService *resources = IOService::getResourceService();
++	IONetworkStack *stack = OSTypeAlloc(IONetworkStack);
++	if (resources != NULL && stack != NULL && stack->init() && stack->attach(resources)) {
++		if (!stack->start(resources)) {
++			stack->detach(resources);
++		}
++		stack->release();
++	} else {
++		OSSafeReleaseNULL(stack);
++		IOLog("STAR45 NET: failed to publish IONetworkStack\n");
++	}
++
++	IOService *platform = IOService::getPlatform();
++	IOEthernetController *controller = OSTypeAlloc(IOEthernetController);
++	IOEthernetInterface *iface = OSTypeAlloc(IOEthernetInterface);
++	if (platform == NULL || controller == NULL || iface == NULL ||
++	    !controller->init() || !iface->init()) {
++		OSSafeReleaseNULL(controller);
++		OSSafeReleaseNULL(iface);
++		IOLog("STAR45 NET: failed to allocate controller/interface\n");
++		return;
++	}
++
++	OSData *mac = OSData::withBytes(address, 6);
++	if (mac != NULL) {
++		controller->setProperty("IOMACAddress", mac);
++		mac->release();
++	}
++	controller->setProperty("IOBuiltin", true);
++	controller->setProperty("IOVendor", "Star");
++	controller->setProperty("IOModel", "USB Ethernet");
++
++	if ((controller = (IOEthernetController *)star45_publish(controller, platform, "StarUSBEthernetController")) == NULL) {
++		iface->release();
++		IOLog("STAR45 NET: controller did not start\n");
++		return;
++	}
++
++	iface->setProperty("BSD Name", interface);
++	iface->setProperty("IOInterfaceName", interface);
++	iface->setProperty("IOInterfaceNamePrefix", "en");
++	OSNumber *num = OSNumber::withNumber(6ULL, 32); /* IFT_ETHER */
++	if (num != NULL) {
++		iface->setProperty("IOInterfaceType", num);
++		num->release();
++	}
++	num = OSNumber::withNumber(0ULL, 32);
++	if (num != NULL) {
++		iface->setProperty("IOInterfaceUnit", num);
++		num->release();
++	}
++	iface->setProperty("IOBuiltin", true);
++	iface->setProperty("IOPrimaryInterface", true);
++	iface->setProperty("IOActiveMedium", "1000baseT");
++
++	if (star45_publish(iface, controller, "en0") == NULL) {
++		IOLog("STAR45 NET: interface did not start\n");
++	} else {
++		IOLog("STAR45 NET: published IONetworkStack + IOEthernetInterface (%s)\n", interface);
++		iface->release();
++	}
++	controller->release();
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -56,25 +56,28 @@
+ sweet_rtc_read(uint32_t *out)
+ {
+ 	uint8_t ctrl = 0, b[4], again = 0;
++	const uint16_t base = 0x6100; /* SM8350 PMK8350 rtc@6100 (Linux pmk8350_regs) */
+ 
+-	if (sweet_spmi_init() != 0 || sweet_spmi_read(0, 0x6046, &ctrl) != 0) {
++	if (sweet_spmi_init() != 0 || sweet_spmi_read(0, base + 0x46, &ctrl) != 0) {
+ 		return -1;
+ 	}
+ 	if ((ctrl & 0x80) == 0) {
++		IOLog("STAR45 RTC: pmk8350 ctrl@0x%x=0x%02x (disabled)\n", base + 0x46, ctrl);
+ 		return -2;                             /* RTC_ENABLE clear: the counter is not running */
+ 	}
+ 	for (int tries = 0; tries < 3; tries++) {
+ 		for (unsigned i = 0; i < 4; i++) {
+-			if (sweet_spmi_read(0, 0x6048 + i, &b[i]) != 0) {
++			if (sweet_spmi_read(0, base + 0x48 + i, &b[i]) != 0) {
+ 				return -1;
+ 			}
+ 		}
+ 		/* the low byte again: a carry between the reads makes the four bytes inconsistent */
+-		if (sweet_spmi_read(0, 0x6048, &again) != 0) {
++		if (sweet_spmi_read(0, base + 0x48, &again) != 0) {
+ 			return -1;
+ 		}
+ 		if (again == b[0]) {
+ 			*out = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
++			IOLog("STAR45 RTC: pmk8350 ctrl=0x%02x counter=%u\n", ctrl, *out);
+ 			return 0;
+ 		}
+ 	}
+@@ -217,6 +221,9 @@
+ 		err = sweet_rtc_read(&sweet_rtc_counter);
+ 		sweet_rtc_abs = mach_absolute_time();
+ 		sweet_rtc_ok = err == 0;
++		if (sweet_rtc_ok && sweet_rtc_offset == 0 && sweet_rtc_floor > 0 && (int64_t)sweet_rtc_counter < sweet_rtc_floor) {
++			sweet_rtc_offset = sweet_rtc_floor - (int64_t)sweet_rtc_counter;
++		}
+ 		IOLog("SWEET RTC: %s %u, sweetrtcoff=%lld sweetepoch=%lld\n",
+ 		    sweet_rtc_ok ? "counter" : "no counter, error", sweet_rtc_ok ? sweet_rtc_counter : (unsigned)-err,
+ 		    (long long)sweet_rtc_offset, (long long)sweet_rtc_floor);
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -36,10 +36,12 @@
+ #include <net/if_media.h>
+ #include <net/dlil.h>
+ #include <sys/kern_event.h>
++#include <net/bpf.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void sweet_usb_probe(void);
+ static void sweet_usb_gadget_start(vm_offset_t dwc);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern void StarUSBEthernetStart(const char *interface, const uint8_t *address);
+ 
+ #define GCC_PA                  0x00100000
+@@ -526,6 +528,7 @@
+ 			stats.packets_in = 1;
+ 			stats.bytes_in = len;
+ 			ud.rx_frames++;
++			bpf_tap_in(ud.ifp, DLT_EN10MB, m, frame_header, sizeof(struct ether_header));
+ 			ifnet_input(ud.ifp, m, &stats);
+ 		} else if (m != NULL) {
+ 			mbuf_freem(m);
+@@ -571,6 +574,7 @@
+ 		return 0;
+ 	}
+ 	ifnet_stat_increment_out(ifp, 1, mbuf_pkthdr_len(m), 0);
++	bpf_tap_out(ifp, DLT_EN10MB, m, NULL, 0);
+ 	ud.txq[(ud.txq_head + ud.txq_count) % UD_TXQ] = m;
+ 	ud.txq_count++;
+ 	ud_tx_kick_locked();
+@@ -617,6 +621,8 @@
+ 	case SIOCAIFADDR:
+ 		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+ 		return 0;
++	case SIOCDIFADDR:
++		return 0;
+ 	case SIOCSIFFLAGS:
+ 	case SIOCADDMULTI:
+ 	case SIOCDELMULTI:
+@@ -631,7 +637,7 @@
+ {
+ }
+ 
+-/* ue0, 192.168.7.2/24 (the host side is 192.168.7.1). */
++/* en0, 192.168.7.2/24 (the host side is 192.168.7.1). */
+ static void
+ ud_if_create(void)
+ {
+@@ -646,7 +652,7 @@
+ 	init.flags = IFNET_INIT_LEGACY;
+ 	init.uniqueid = "sweet-usb-ecm";
+ 	init.uniqueid_len = sizeof("sweet-usb-ecm") - 1;
+-	init.name = "ue";
++	init.name = "en";
+ 	init.unit = 0;
+ 	init.family = IFNET_FAMILY_ETHERNET;
+ 	init.type = IFT_ETHER;
+@@ -673,6 +679,7 @@
+ 		return;
+ 	}
+ 	ifnet_set_lladdr(ud.ifp, ud_phone_mac, ETHER_ADDR_LEN);
++	bpfattach(ud.ifp, DLT_EN10MB, sizeof(struct ether_header));
+ 
+ 	errno_t err = proto_plumb(PF_INET, ud.ifp);
+ 	socket_t so = NULL;
+@@ -682,7 +689,7 @@
+ 	if (err == 0) {
+ 		struct ifaliasreq ifra;
+ 		bzero(&ifra, sizeof(ifra));
+-		snprintf(ifra.ifra_name, sizeof(ifra.ifra_name), "ue0");
++		snprintf(ifra.ifra_name, sizeof(ifra.ifra_name), "en0");
+ 		struct sockaddr_in *a = (struct sockaddr_in *)&ifra.ifra_addr;
+ 		a->sin_len = sizeof(*a);
+ 		a->sin_family = AF_INET;
+@@ -698,7 +705,8 @@
+ 		sock_close(so);
+ 	}
+ 	ifnet_set_flags(ud.ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
+-	printf("SWEET USB: ue0 192.168.7.2/24 %s (err %d)\n", err ? "NOT configured" : "up", err);
++	printf("STAR45 USB: en0 192.168.7.2/24 %s (err %d)\n", err ? "NOT configured" : "up", err);
++	StarUSBEthernetStart("en0", ud_phone_mac);
+ }
+ 
+ static void
+@@ -708,6 +716,7 @@
+ 		uint32_t type = (ev >> 8) & 0xf;
+ 		if (type == 1) {        /* USB reset */
+ 			__atomic_store_n(&star40_host,0,__ATOMIC_RELAXED);
++			ud_link_event(false);
+ 			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
+ 			printf("SWEET USB: bus reset\n");
+ 		} else if (type == 2) { /* connect done */
+@@ -721,6 +730,7 @@
+ 			printf("SWEET USB: connected, speed %u\n", speed);
+ 		} else if (type == 0) {
+ 			__atomic_store_n(&star40_host,0,__ATOMIC_RELAXED);
++			ud_link_event(false);
+ 			printf("SWEET USB: disconnect\n");
+ 		}
+ 		return;

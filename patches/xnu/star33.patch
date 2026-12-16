@@ -1,0 +1,246 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -1005,12 +1005,12 @@
+ 		uint32_t irq = touch_rd(se, SE_IRQ);
+ 		if (irq & (SE_DONE | SE_ERRORS)) {
+ 			touch_wr(se, SE_IRQ_CLR, irq);
+-			printf("STAR32 CS active=%u irq=%#x\n", (unsigned)assert_cs, irq);
++			if (irq & SE_ERRORS) printf("STAR33 CS active=%u irq=%#x\n", (unsigned)assert_cs, irq);
+ 			return (irq & SE_DONE) && !(irq & SE_ERRORS);
+ 		}
+ 		delay(1);
+ 	}
+-	printf("STAR32 CS timeout active=%u\n", (unsigned)assert_cs);
++	printf("STAR33 CS timeout active=%u\n", (unsigned)assert_cs);
+ 	return false;
+ }
+ 
+@@ -1041,8 +1041,75 @@
+ 		ok = false;
+ 	}
+ 	touch_wr(se, SE_IRQ_CLR, touch_rd(se, SE_IRQ));
+-	printf("STAR32 TS phase=%u len=%u irq=%#x words=%u ok=%d\n", op, n, irq, count, ok);
++	if (!ok) printf("STAR33 TS phase=%u len=%u irq=%#x words=%u ok=%d\n", op, n, irq, count, ok);
+ 	return ok;
++}
++
++static bool
++star_event(vm_offset_t se, uint8_t ev[8])
++{
++	uint32_t words[3] = {0};
++	if (!star_cs(se, true)) return false;
++	bool ok = star_phase(se, 1, 1, 0x87, 0, NULL) &&
++	    star_phase(se, 2, 9, 0, 0, words);
++	delay(10);
++	if (!star_cs(se, false) || !ok) return false;
++	memcpy(ev, (const uint8_t *)words + 1, 8);
++	return true;
++}
++
++static void
++star_run_touch(vm_offset_t se)
++{
++	uint8_t ev[8] = {0};
++	bool down[10] = {0};
++	int x[10] = {0}, y[10] = {0};
++	unsigned events = 0, frames = 0, ids = 0;
++	// Drain only the startup records. Never replay a queued contact.
++	for (unsigned k = 0; k < 32; ++k) {
++		if (!star_event(se, ev)) return;
++		if (ev[0] == 0) break;
++		printf("STAR33 boot event=%02x\n", (unsigned)ev[0]);
++	}
++	if (!star_cs(se, true)) return;
++	bool started = star_phase(se, 1, 3, 0x0100a0u, 0, NULL);
++	delay(10);
++	if (!star_cs(se, false) || !started) return;
++	printf("STAR33 scanning active, polling touch FIFO\n");
++	for (;;) {
++		for (unsigned k = 0; k < 32; ++k) {
++			if (!star_event(se, ev)) goto stop;
++			if (ev[0] == 0) break;
++			unsigned kind = ev[0] >> 4, finger = ev[1] >> 4;
++			if (ids++ < 12) printf("STAR33 event=%02x type=%u\n", (unsigned)ev[0], (unsigned)(ev[1] & 15));
++			if (ev[0] == 0xff || ev[0] == 3) goto stop;
++			if ((ev[0] & 3) == 3 && finger < 10 && kind >= 1 && kind <= 3) {
++				int px = ev[2] | ((ev[3] & 15) << 8);
++				int py = (ev[3] >> 4) | (ev[4] << 4);
++				if (kind == 3 || (ev[1] & 15) != 1) {
++					if (down[finger]) {
++						sweet_hid_touch(finger, 0, x[finger], y[finger]);
++						down[finger] = false;
++						++events;
++					}
++				} else if (px <= 1440 && py <= 3200 && (kind == 1 || down[finger])) {
++					down[finger] = true;
++					x[finger] = px;
++					y[finger] = py;
++					sweet_hid_touch(finger, 1, px, py);
++					++events;
++				}
++			}
++			if (!(ev[7] & 31)) break;
++		}
++		if (++frames % 1000u == 0 && frames <= 12000u)
++			printf("STAR33 polls=%u hid=%u\n", frames, events);
++		touch_wait(8);
++	}
++stop:
++	for (int i = 0; i < 10; ++i)
++		if (down[i]) sweet_hid_touch(i, 0, x[i], y[i]);
++	printf("STAR33 stopped polls=%u hid=%u\n", frames, events);
+ }
+ 
+ static void
+@@ -1052,7 +1119,7 @@
+ 	    touch_rd(se, SE_DMA) || touch_rd(se, SE_TX_COUNT) ||
+ 	    touch_rd(se, SE_RX_COUNT) || touch_rd(se, SE_IRQ) ||
+ 	    touch_rd(se, SE_MCLK) != 0x11) {
+-		printf("STAR32 TS not idle or unexpected configuration\n");
++		printf("STAR33 TS not idle or unexpected configuration\n");
+ 		return;
+ 	}
+ 	const unsigned pins[] = {22, 23, 48, 49, 50, 51, 132};
+@@ -1060,12 +1127,12 @@
+ 	for (unsigned i = 0; i < 7; ++i) {
+ 		p[i] = ml_io_map(0x0f100000u + pins[i] * 4096u, 4096);
+ 		if (!p[i] || touch_rd(p[i], 0) != 1 || (touch_rd(p[i], 4) & 2)) {
+-			printf("STAR32 TS gpio%u changed, stop\n", pins[i]);
++			printf("STAR33 TS gpio%u changed, stop\n", pins[i]);
+ 			return;
+ 		}
+ 	}
+ 	int rc = star_touch_vdd();
+-	printf("STAR32 TS VDD request rc=%d\n", rc);
++	printf("STAR33 TS VDD request rc=%d\n", rc);
+ 	if (rc) return;
+ 	touch_wait(10);
+ 	touch_gpio_at(p[0], 0, 0, 0, 3, true, false);
+@@ -1073,7 +1140,7 @@
+ 	touch_gpio_at(p[6], 0, 0, 0, 0, true, true);
+ 	touch_wait(20);
+ 	if (!(touch_rd(p[6], 4) & 2)) {
+-		printf("STAR32 TS AVDD enable latch failed\n");
++		printf("STAR33 TS AVDD enable latch failed\n");
+ 		goto restore;
+ 	}
+ 	const uint32_t reg[] = {0x224,0x22c,0x230,0x24c,0x250,0x25c,0x268,0x254,
+@@ -1085,24 +1152,25 @@
+ 		touch_wr(se, reg[i], cfg[i]);
+ 	}
+ 	touch_wr(se, 0x20, 1);
+-	printf("STAR32 TS outputs=%#x previous=%#x\n", touch_rd(se, 0x24), old[15]);
++	printf("STAR33 TS outputs=%#x previous=%#x\n", touch_rd(se, 0x24), old[15]);
+ 	if (touch_rd(se, 0x24) != 0x7f || touch_rd(se, SE_MCLK) != 0x201) goto restore_se;
+ 	/* Internal loopback only while reset is low and GPIO mux is disconnected. */
+ 	uint32_t loop[2] = {0, 0};
+ 	touch_wr(se, 0x22c, 1);
+ 	bool loop_ok = star_phase(se, 3, 8, 0xa55ac33c, 0xf00f6996, loop);
+ 	touch_wr(se, 0x22c, 0);
+-	printf("STAR32 TS loop=%08x,%08x match=%d\n", loop[0], loop[1],
++	printf("STAR33 TS loop=%08x,%08x match=%d\n", loop[0], loop[1],
+ 	    loop_ok && loop[0] == 0xa55ac33c && loop[1] == 0xf00f6996);
+ 	if (!loop_ok || touch_rd(se, 0x22c)) goto restore_se;
+ 	for (unsigned i = 2; i < 6; ++i) touch_gpio_at(p[i], 0, 1, 0, 2, false, false);
+ 	touch_wait(5);
+ 	touch_wr(p[0], 4, 2);
+ 	touch_wait(200);
+-	printf("STAR32 TS avdd=%#x reset=%#x int=%#x\n", touch_rd(p[6],4), touch_rd(p[0],4), touch_rd(p[1],4));
+-	printf("STAR32 TS divider=%#x sel=%#x\n", touch_rd(se, SE_MCLK), touch_rd(se, SE_CLK_SEL));
++	printf("STAR33 TS avdd=%#x reset=%#x int=%#x\n", touch_rd(p[6],4), touch_rd(p[0],4), touch_rd(p[1],4));
++	printf("STAR33 TS divider=%#x sel=%#x\n", touch_rd(se, SE_MCLK), touch_rd(se, SE_CLK_SEL));
+ 	if (touch_rd(se, SE_STATUS) == 0 && (touch_rd(p[0],4) & 2) &&
+ 	    touch_rd(se, SE_MCLK) == 0x201) {
++		unsigned matched = 0;
+ 		for (unsigned attempt = 0; attempt < 2; ++attempt) {
+ 			uint32_t rx[2] = {0,0};
+ 			if (!star_cs(se, true)) break;
+@@ -1110,10 +1178,12 @@
+ 			    star_phase(se, 2, 3, 0, 0, rx);
+ 			delay(10);
+ 			if (!star_cs(se, false) || !ok) break;
+-			printf("STAR32 TS rx=%08x chip=%02x:%02x int=%#x\n",
++			printf("STAR33 TS rx=%08x chip=%02x:%02x int=%#x\n",
+ 			    rx[0], (rx[0] >> 8) & 255u, (rx[0] >> 16) & 255u, touch_rd(p[1], 4));
++			if ((rx[0] & 0xffff00u) == 0x393600u) ++matched;
+ 			touch_wait(20);
+ 		}
++		if (matched == 2) star_run_touch(se);
+ 	}
+ restore_se:
+ 	if (!(touch_rd(se, SE_STATUS) & 1)) {
+@@ -1127,7 +1197,7 @@
+ 	touch_wr(p[6], 0, 1);
+ 	touch_wr(p[0], 0, 1);
+ 	touch_wr(p[1], 0, 1);
+-	printf("STAR32 TS pins restored, VDD vote kept until reboot\n");
++	printf("STAR33 TS pins restored, VDD vote kept until reboot\n");
+ }
+ 
+ /* Only vote SE11 and its wrapper AHB clocks for the protocol read. */
+@@ -1135,12 +1205,12 @@
+ star_touch_probe(__unused void *arg, __unused wait_result_t result)
+ {
+ 	touch_wait(25000);
+-	printf("STAR32 TS inspect\n");
++	printf("STAR33 TS inspect\n");
+ 	const unsigned pins[] = {22, 23, 48, 49, 50, 51, 132};
+ 	for (unsigned i = 0; i < sizeof(pins)/sizeof(pins[0]); i++) {
+ 		vm_offset_t pin = ml_io_map(0x0f100000u + 4096u * pins[i], 0x1000);
+ 		if (pin) {
+-			printf("STAR32 TS gpio%u cfg=%#x io=%#x\n", pins[i],
++			printf("STAR33 TS gpio%u cfg=%#x io=%#x\n", pins[i],
+ 			    touch_rd(pin, 0), touch_rd(pin, 4));
+ 		}
+ 	}
+@@ -1155,7 +1225,7 @@
+ 		uint32_t m = touch_rd(gcc, 0x004);
+ 		uint32_t s = touch_rd(gcc, 0x008);
+ 		uint32_t se = touch_rd(gcc, 0x39c);
+-		printf("STAR32 TS vote=%#x add=%#x m=%#x s=%#x se=%#x rcg=%#x\n",
++		printf("STAR33 TS vote=%#x add=%#x m=%#x s=%#x se=%#x rcg=%#x\n",
+ 		    touch_rd(vote, 8), add, m, s, se, touch_rd(gcc, 0x3a4));
+ 		/* SM8350 wrapper AHB branches may idle automatically (HWCG bit 1).
+ 		 * SE11 itself must be running. Only read status after the vote is confirmed. */
+@@ -1164,23 +1234,23 @@
+ 		const uint32_t v = touch_rd(vote, 8);
+ 		if (v != 0xffffffffu && (v & mask) == mask && ahb_m && ahb_s &&
+ 		    m != 0xffffffffu && s != 0xffffffffu && !(se & 0x80000000u)) {
+-			printf("STAR32 TS reading SE11\n");
++			printf("STAR33 TS reading SE11\n");
+ 			uint32_t fw = touch_rd(base, SE_FW);
+-			printf("STAR32 TS protocol=%u fw=%#x status=%#x tx=%#x rx=%#x clk=%#x mode=%#x\n",
++			printf("STAR33 TS protocol=%u fw=%#x status=%#x tx=%#x rx=%#x clk=%#x mode=%#x\n",
+ 			    (fw >> 8) & 255u, fw, touch_rd(base, SE_STATUS), touch_rd(base, SE_HW_TX),
+ 			    touch_rd(base, SE_HW_RX), touch_rd(base, SE_MCLK), touch_rd(base, SE_DMA));
+-			printf("STAR32 TS cfg=%#x irq=%#x rxcount=%#x txcount=%#x\n",
++			printf("STAR33 TS cfg=%#x irq=%#x rxcount=%#x txcount=%#x\n",
+ 			    touch_rd(base, 0x28), touch_rd(base, SE_IRQ),
+ 			    touch_rd(base, SE_RX_COUNT), touch_rd(base, SE_TX_COUNT));
+ 			if (touch_rd(gcc, 0x3a4) == 0x100000) star_read_id(base);
+ 		} else {
+-			printf("STAR32 TS clock check failed, SE11 skipped\n");
++			printf("STAR33 TS clock check failed, SE11 skipped\n");
+ 		}
+ 		if (add) touch_wr(vote, 8, touch_rd(vote, 8) & ~add);
+-		printf("STAR32 TS released=%u\n", (touch_rd(vote, 8) & mask) == (old & mask) ? 1u : 0u);
++		printf("STAR33 TS released=%u\n", (touch_rd(vote, 8) & mask) == (old & mask) ? 1u : 0u);
+ 	}
+ 	
+-	printf("STAR32 TS probe done\n");
++	printf("STAR33 TS probe done\n");
+ 	(void)thread_terminate(current_thread());
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -569,8 +569,7 @@
+ 	IOLockUnlock(fLock);
+ 
+ 	if (was != down) {
+-		IOLog("SWEET HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y,
+-		    fEdge[finger] ? " edge" : "");
++		IOLog("STAR33 HID %s%s\n", down ? "down" : "up", fEdge[finger] ? " edge" : "");
+ 	}
+ 	dispatchEvent(collection);
+ 	collection->release();

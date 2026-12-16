@@ -1,0 +1,33 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -245,11 +245,13 @@
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+-	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
++	// star: let backboardd target its 1125x2436 render size directly.
++	const bool starPanel = fWidth == 1440 && fHeight == 3200;
++	if (!native && (starPanel || (fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H))) {
+ 		fLogicalW = SWEET_FB_LOGICAL_W;
+ 		fLogicalH = SWEET_FB_LOGICAL_H;
+ 	}
+-	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
++	fOffX = ((int32_t)fLogicalW - (int32_t)fWidth) / 2;
+ 	fOffY = sweet_fb_offy(fLogicalH, fHeight);
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+@@ -530,6 +532,14 @@
+ 			/* Not PE_initialize_console(kPEDisableScreen): its console switch
+ 			 * writes the read-only-late cons_ops_index and panics. */
+ 			sweet_console_muted = 1;
++			// Remove stale console text around the narrower image once.
++			if (fLogicalW < fWidth && fLogicalH < fHeight) {
++				for (uint32_t row = 0; row < fHeight; ++row) {
++					bzero((void *)(fPixels + (uint64_t)row * fRowBytes), (size_t)fWidth * 4);
++				}
++			}
++			IOLog("STAR25 panel=%ux%u logical=%ux%u origin=%d,%d\n",
++			    fWidth, fHeight, fLogicalW, fLogicalH, -fOffX, -fOffY);
+ 		}
+ 	}
+ 

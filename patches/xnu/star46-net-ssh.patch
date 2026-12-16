@@ -1,0 +1,244 @@
+--- a/iokit/Kernel/arm/StarUSBEthernet.cpp
++++ b/iokit/Kernel/arm/StarUSBEthernet.cpp
+@@ -19,6 +19,8 @@
+ #include <sys/proc.h>
+ 
+ extern "C" void StarUSBEthernetStart(const char *interface, const uint8_t *address);
++extern "C" void star46_net_status(void);
++static unsigned star46_stack_opens, star46_net_ready;
+ 
+ class IONetworkStack : public IOService
+ {
+@@ -57,6 +59,7 @@
+ 	if (!IOUserClient::start(provider)) {
+ 		return false;
+ 	}
++	__atomic_fetch_add(&star46_stack_opens, 1u, __ATOMIC_RELAXED);
+ 	proc_selfname(who, sizeof(who));
+ 	IOLog("STAR45 NET: IONetworkStack opened by %s (busy=%u)\n", who,
+ 	    (unsigned)IOService::getServiceRoot()->getBusyState());
+@@ -160,7 +163,7 @@
+ 		controller->setProperty("IOMACAddress", mac);
+ 		mac->release();
+ 	}
+-	controller->setProperty("IOBuiltin", true);
++	controller->setProperty("IOBuiltin", false);
+ 	controller->setProperty("IOVendor", "Star");
+ 	controller->setProperty("IOModel", "USB Ethernet");
+ 
+@@ -183,16 +186,24 @@
+ 		iface->setProperty("IOInterfaceUnit", num);
+ 		num->release();
+ 	}
+-	iface->setProperty("IOBuiltin", true);
++	iface->setProperty("IOBuiltin", false);
+ 	iface->setProperty("IOPrimaryInterface", true);
+ 	iface->setProperty("IOActiveMedium", "1000baseT");
+ 
+ 	if (star45_publish(iface, controller, "en0") == NULL) {
+ 		IOLog("STAR45 NET: interface did not start\n");
+ 	} else {
++		star46_net_ready = 1;
+ 		IOLog("STAR45 NET: published IONetworkStack + IOEthernetInterface (%s)\n", interface);
+ 		iface->release();
+ 	}
+ 	controller->release();
+ }
++
++void
++star46_net_status(void)
++{
++	IOLog("STAR46 NET: en0_ready=%u stack_opens=%u\n", star46_net_ready,
++	    __atomic_load_n(&star46_stack_opens, __ATOMIC_RELAXED));
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -89,6 +89,15 @@
+ 	return (int64_t)sweet_rtc_counter + (int64_t)(ns / NSEC_PER_SEC);
+ }
+ 
++extern "C" void star46_rtc_status(void);
++void
++star46_rtc_status(void)
++{
++	IOLog("STAR46 RTC: ok=%u counter=%u off=%lld floor=%lld now=%lld\n",
++	    (unsigned)sweet_rtc_ok, sweet_rtc_counter, (long long)sweet_rtc_offset,
++	    (long long)sweet_rtc_floor, (long long)(sweet_rtc_now(NULL) + sweet_rtc_offset));
++}
++
+ void
+ SweetPlatformExpert::getUTCTimeOfDay(clock_sec_t *secs, clock_nsec_t *nsecs)
+ {
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -19,6 +19,9 @@
+ extern "C" void star35_wall_report(void);
+ extern "C" void star36_glink(void);
+ extern "C" int star40_host_present(void);
++extern "C" void star46_rtc_status(void);
++extern "C" void star46_net_status(void);
++extern "C" void star46_ssh_status(void);
+ struct Star40Power {
+ 	bool valid, external, charging, full;
+ };
+@@ -306,6 +309,11 @@
+ 		if (self->fStarSample) {
+ 			unsigned tick=self->fStarSample++;
+ 			if (tick==2) star35_snapshot(tick);
++			if (tick==6 || tick==14) {
++				star46_rtc_status();
++				star46_net_status();
++				star46_ssh_status();
++			}
+ 			uint16_t v[7]={0};
+ 			int ret=star39_sample(v);
+ 			unsigned mv=v[0],pct=v[1],temp=v[3],rm=v[5],fcc=v[6];
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -9875,6 +9875,17 @@
+ 	return ciferror;
+ }
+ 
++int star46_mkdir(const char *path, mode_t mode);
++int
++star46_mkdir(const char *path, mode_t mode)
++{
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, mode & ACCESSPERMS);
++	return mkdir1at(vfs_context_current(), CAST_USER_ADDR_T(path), &va, AT_FDCWD,
++	    UIO_SYSSPACE);
++}
++
+ int
+ mkdir(proc_t p, struct mkdir_args *uap, __unused int32_t *retval)
+ {
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1079,6 +1079,117 @@
+ 	bsd_init_kprintf("done\n");
+ }
+ 
++#include <sys/fcntl.h>
++#include <sys/vnode.h>
++extern int mdevgetrange(int devid, uint64_t *base, uint64_t *size);
++extern int star46_mkdir(const char *path, mode_t mode);
++
++static unsigned star46_ssh_dirs, star46_ssh_files, star46_ssh_errs;
++static int star46_ssh_rc = -1;
++
++void star46_ssh_status(void);
++void
++star46_ssh_status(void)
++{
++	printf("STAR46 SSH: rc=%d dirs=%u files=%u errs=%u\n",
++	    star46_ssh_rc, star46_ssh_dirs, star46_ssh_files, star46_ssh_errs);
++}
++
++static void
++star46_unpack_ssh(proc_t p)
++{
++	int want = 0;
++	uint64_t base = 0, size = 0;
++
++	(void)PE_parse_boot_argn("starssh", &want, sizeof(want));
++	if (want != 1) {
++		star46_ssh_rc = 0;
++		return;
++	}
++	if (mdevgetrange(0, &base, &size) != 0 || base == 0 || size < 12) {
++		star46_ssh_rc = -2;
++		printf("STAR46 SSH: no md0 range (base=%#llx size=%llu)\n", base, size);
++		return;
++	}
++	const uint8_t *buf = (const uint8_t *)(uintptr_t)base;
++	if (memcmp(buf, "STARSSH1", 8) != 0) {
++		star46_ssh_rc = -3;
++		printf("STAR46 SSH: bad magic\n");
++		return;
++	}
++	uint32_t count = 0;
++	memcpy(&count, buf + 8, 4);
++	uint64_t off = 12;
++	vfs_context_t ctx = vfs_context_current();
++	kauth_cred_t cred = vfs_context_ucred(ctx);
++
++	for (uint32_t i = 0; i < count; ++i) {
++		if (off + 12 > size) {
++			star46_ssh_errs++;
++			break;
++		}
++		uint8_t kind = buf[off];
++		uint16_t mode = 0;
++		uint32_t plen = 0, dlen = 0;
++		memcpy(&mode, buf + off + 2, 2);
++		memcpy(&plen, buf + off + 4, 4);
++		memcpy(&dlen, buf + off + 8, 4);
++		off += 12;
++		uint64_t ppad = (plen + 3u) & ~3u;
++		uint64_t dpad = (dlen + 3u) & ~3u;
++		if (plen == 0 || plen > MAXPATHLEN || off + ppad + dpad > size) {
++			star46_ssh_errs++;
++			break;
++		}
++		const char *path = (const char *)(buf + off);
++		const uint8_t *data = buf + off + ppad;
++		off += ppad + dpad;
++
++		if (kind == 0) {
++			int e = star46_mkdir(path, mode);
++			if (e == 0 || e == EEXIST) {
++				star46_ssh_dirs++;
++			} else {
++				star46_ssh_errs++;
++				printf("STAR46 SSH: mkdir %s err=%d\n", path, e);
++			}
++		} else if (kind == 1) {
++			vnode_t vp = NULLVP;
++			int e = vnode_open(path, FREAD | FWRITE | O_CREAT | O_TRUNC | O_NOFOLLOW_ANY, mode, 0, &vp, ctx);
++			if (e == 0) {
++				uint32_t written = 0;
++				while (written < dlen && e == 0) {
++					uint32_t chunk = dlen - written;
++					if (chunk > 65536u) chunk = 65536u;
++					int left = 0;
++					e = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)(data + written), (int)chunk,
++					    (off_t)written, UIO_SYSSPACE, IO_UNIT, cred, &left, p);
++					if (e == 0 && left != 0) e = EIO;
++					written += chunk;
++				}
++				if (e == 0) {
++					struct vnode_attr va;
++					VATTR_INIT(&va);
++					VATTR_SET(&va, va_uid, 0);
++					VATTR_SET(&va, va_gid, 0);
++					VATTR_SET(&va, va_mode, mode);
++					(void)vnode_setattr(vp, &va, ctx);
++				}
++				int ce = vnode_close(vp, FREAD | FWRITE, ctx);
++				if (e == 0) e = ce;
++			}
++			if (e == 0) {
++				star46_ssh_files++;
++			} else {
++				star46_ssh_errs++;
++				printf("STAR46 SSH: file %s err=%d\n", path, e);
++			}
++		}
++	}
++	star46_ssh_rc = (star46_ssh_errs == 0) ? 1 : -4;
++	star46_ssh_status();
++}
++
+ void
+ bsdinit_task(void)
+ {
+@@ -1105,6 +1210,7 @@
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++	star46_unpack_ssh(p);
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }

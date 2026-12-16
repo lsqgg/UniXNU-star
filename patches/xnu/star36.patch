@@ -1,0 +1,155 @@
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -163,21 +163,34 @@
+  *		VNOP_READLINK:???
+  */
+ /* Aggregate system wallpaper lookups, never record file names or user paths. */
+-static unsigned star35_wp[9][2];
++static unsigned star35_wp[18][2];
+ void star35_wall_report(void);
+ void
+ star35_wall_report(void)
+ {
+-	for (unsigned i = 1; i < 9; i++) {
++	for (unsigned i = 1; i < 18; i++) {
+ 		unsigned ok = __atomic_load_n(&star35_wp[i][0], __ATOMIC_RELAXED);
+ 		unsigned fail = __atomic_load_n(&star35_wp[i][1], __ATOMIC_RELAXED);
+-		if (ok || fail) printf("STAR35 WALL kind=%u ok=%u err=%u\n", i, ok, fail);
++		if (ok || fail) printf("STAR36 WALL kind=%u ok=%u err=%u\n", i, ok, fail);
+ 	}
+ }
+ static unsigned
+ star35_wall_kind(const char *s)
+ {
+ 	if (s[0] != '/') return 0;
++	if (s[1] == 'S' && strnstr(s, "/System/Library/", 16)) {
++		if (strnstr(s, "/CollectionsPoster.appex", MAXPATHLEN)) return 9;
++		if (strnstr(s, "/GradientPosterExtension.appex", MAXPATHLEN)) return 10;
++		if (strnstr(s, "/WallpaperKit.framework", MAXPATHLEN)) return 11;
++		if (strnstr(s, "/PosterKit.framework", MAXPATHLEN)) return 12;
++	}
++	if (s[1] == 'v' || s[1] == 'p') {
++		if (strnstr(s, "/Library/PosterBoard", MAXPATHLEN)) return 13;
++		if (strnstr(s, "/Library/SpringBoard/LockBackground", MAXPATHLEN)) return 14;
++		if (strnstr(s, "/Library/Wallpaper", MAXPATHLEN)) return 15;
++	}
++	if (strnstr(s, "/Applications/PosterBoard.app/PosterBoard", MAXPATHLEN)) return 16;
++	if (strnstr(s, "/Library/Wallpaper/", MAXPATHLEN) && s[1] != 'L') return 17;
+ 	if (strncmp(s, "/Library/Wallpaper/", 19) == 0) {
+ 		if (strnstr(s, "DefaultWallpapers", MAXPATHLEN)) return 1;
+ 		if (strnstr(s, "Solid_Black", MAXPATHLEN)) return 2;
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -4478,6 +4478,15 @@
+ 
+ 	/* flag exec has occurred, notify only if it has not failed due to FP Key error */
+ 	if (!error && ((p->p_lflag & P_LTERM_DECRYPTFAIL) == 0)) {
++		{
++			static const char * const names[] = {"SpringBoard","Preferences","PosterBoard","PaperBoard","CollectionsPoster","GradientPosterExtension","LegacyPoster","pkd","lsd","extensionkitservice","chronod","posterboardd","pluginkit","WallpaperAgent","extensionkitd","AegirPoster"};
++			for (unsigned j=0; j<sizeof(names)/sizeof(names[0]); ++j) {
++				if (strcmp(p->p_name, names[j]) == 0) {
++					printf("STAR36 EXEC %s pid=%d\n", names[j], proc_getpid(p));
++					break;
++				}
++			}
++		}
+ 		proc_knote(p, NOTE_EXEC);
+ 	}
+ 
+@@ -5059,6 +5068,15 @@
+ 
+ 	/* flag exec has occurred, notify only if it has not failed due to FP Key error */
+ 	if (exec_done && ((p->p_lflag & P_LTERM_DECRYPTFAIL) == 0)) {
++		{
++			static const char * const names[] = {"SpringBoard","Preferences","PosterBoard","PaperBoard","CollectionsPoster","GradientPosterExtension","LegacyPoster","pkd","lsd","extensionkitservice","chronod","posterboardd","pluginkit","WallpaperAgent","extensionkitd","AegirPoster"};
++			for (unsigned j=0; j<sizeof(names)/sizeof(names[0]); ++j) {
++				if (strcmp(p->p_name, names[j]) == 0) {
++					printf("STAR36 EXEC %s pid=%d\n", names[j], proc_getpid(p));
++					break;
++				}
++			}
++		}
+ 		proc_knote(p, NOTE_EXEC);
+ 	}
+ 
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -49,6 +49,51 @@
+ 		}
+ 	}
+ 	return found;
++}
++
++
++/* Star: look at ADSP GLINK allocation headers only. Never touch a FIFO,
++ * signal the remote, or allocate shared items. All offsets are 32-bit aligned. */
++static int
++star36_adsp(vm_offset_t base)
++{
++	const unsigned end = 0x1ff000u;
++	if (sp_rd(base,end) != 0x434f5424u || sp_rd(base,end+4) != 1) return -1;
++	unsigned n = sp_rd(base,end+8);
++	if (!n || n > (4096u-32u)/48u) return -2;
++	for (unsigned k=0; k<n; ++k) {
++		unsigned ent=end+32+k*48;
++		unsigned hosts=sp_rd(base,ent+12);
++		if (hosts != 2u && hosts != 0x20000u) continue;
++		unsigned off=sp_rd(base,ent), size=sp_rd(base,ent+4);
++		if ((off&3) || !off || off>=end || size<32 || size>end-off) return -3;
++		if (sp_rd(base,off)!=0x54525024u || sp_rd(base,off+4)!=hosts ||
++		    sp_rd(base,off+8)!=size) return -4;
++		unsigned limit=sp_rd(base,off+12);
++		if (limit<32 || limit>size || (limit&3)) return -5;
++		unsigned found=0, pos=32;
++		for (unsigned i=0; pos<limit && i<1024; ++i) {
++			if (limit-pos<16) return -6;
++			unsigned h=sp_rd(base,off+pos), len=sp_rd(base,off+pos+4);
++			unsigned pad=sp_rd(base,off+pos+8)>>16;
++			if ((h&65535)!=0xa5a5u || !len || ((pad|len)&3) ||
++			    pad>limit-pos-16 || len>limit-pos-16-pad) return -7;
++			unsigned item=h>>16;
++			if (item>=478 && item<=480) found|=1u<<(item-478);
++			pos+=16+len+pad;
++		}
++		if (pos!=limit || limit!=sp_rd(base,off+12)) return -8;
++		return (int)found;
++	}
++	return -9;
++}
++void star36_glink(void);
++void
++star36_glink(void)
++{
++	static vm_offset_t base;
++	if (!base) base=ml_io_map(0x80900000u,0x200000u);
++	printf("STAR36 ADSP glink_mask=%d\n",base ? star36_adsp(base) : -10);
+ }
+ 
+ int
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -17,6 +17,7 @@
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ 
+ extern "C" void star35_wall_report(void);
++extern "C" void star36_glink(void);
+ 
+ /* The two BCL monitors in star-live.dts. Passive snapshot only, no conversion
+  * request, no configuration writes. Do not infer charge state from USB. */
+@@ -24,6 +25,7 @@
+ {
+ 	IOLog("STAR35 snapshot=%u battery=fallback\n", sample);
+ 	star35_wall_report();
++	if (sample == 2 || sample == 6) star36_glink();
+ 	for (unsigned sid = 2; sid <= 3; ++sid) {
+ 		uint8_t en = 0, v = 0, i = 0;
+ 		bool ready = sweet_spmi_read(sid, 0x4746, &en) == 0;
+@@ -275,7 +277,7 @@
+ 	if (self && self->fRunning) {
+ 		if (self->fStarSample) {
+ 			star35_snapshot(self->fStarSample++);
+-			if (self->fStarSample <= 12) sender->setTimeoutMS(10000);
++			if (self->fStarSample <= 20) sender->setTimeoutMS(10000);
+ 			return;
+ 		}
+ 		self->poll();

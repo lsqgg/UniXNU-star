@@ -1,0 +1,175 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -164,6 +164,8 @@
+ public:
+ 	uint64_t      fPhys;
+ 	uint32_t      fWidth, fHeight, fRowBytes;
++	bool          fStarScale;
++	uint16_t      fStarX[1440];
+ 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+@@ -253,6 +255,13 @@
+ 	}
+ 	fOffX = ((int32_t)fLogicalW - (int32_t)fWidth) / 2;
+ 	fOffY = sweet_fb_offy(fLogicalH, fHeight);
++	fStarScale = starPanel && !native;
++	if (fStarScale) {
++		fOffX = fOffY = 0;
++		for (uint32_t x = 0; x < fWidth; ++x) {
++			fStarX[x] = (uint16_t)((2 * x + 1) * fLogicalW / (2 * fWidth));
++		}
++	}
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+@@ -538,7 +547,7 @@
+ 					bzero((void *)(fPixels + (uint64_t)row * fRowBytes), (size_t)fWidth * 4);
+ 				}
+ 			}
+-			IOLog("STAR25 panel=%ux%u logical=%ux%u origin=%d,%d\n",
++			IOLog("STAR26 fill panel=%ux%u logical=%ux%u origin=%d,%d\n",
+ 			    fWidth, fHeight, fLogicalW, fLogicalH, -fOffX, -fOffY);
+ 		}
+ 	}
+@@ -602,6 +611,10 @@
+ 		}
+ 		if (h > (int32_t)s->height - sy) {
+ 			h = (int32_t)s->height - sy;
++		}
++		if (fStarScale) {
++			if (w > (int32_t)fLogicalW - dx) w = (int32_t)fLogicalW - dx;
++			if (h > (int32_t)fLogicalH - dy) h = (int32_t)fLogicalH - dy;
+ 		}
+ 		if (w > (int32_t)fWidth - dx) {
+ 			w = (int32_t)fWidth - dx;
+@@ -622,6 +635,9 @@
+ 			reason = "bounds";
+ 		} else if (src == 0) {
+ 			reason = "no-map";
++		} else if (fStarScale && ((uint64_t)(sx + w) * 4 > s->bytesPerRow ||
++		    ((src + s->offset) & 3) || (s->bytesPerRow & 3))) {
++			reason = "stride";
+ 		} else if (bpe != 4) {
+ 			reason = "bpe";
+ 		}
+@@ -633,6 +649,10 @@
+ 		} else {
+ 			// A bounded RGB summary only. Ignore alpha, row padding and the heartbeat.
+ 			uint32_t n = 0, lit[3] = {}, hash[3] = {};
++			// First output pixel whose center maps into this logical interval.
++			auto edge = [](uint32_t q, uint32_t dst, uint32_t logical) -> uint32_t {
++				return (2 * q * dst + logical - 1) / (2 * logical);
++			};
+ 			auto sample = [&](unsigned phase) {
+ 				const int32_t visible = (int32_t)fHeight - SWEET_FB_BEAT_ROWS - dy;
+ 				const int32_t rows = h < visible ? h : visible;
+@@ -642,9 +662,11 @@
+ 					uint32_t y = (uint64_t)(2 * j + 1) * rows / (2 * ny);
+ 					for (int32_t i = 0; i < nx; i++) {
+ 						uint32_t x = (uint64_t)(2 * i + 1) * w / (2 * nx);
++						const uint32_t px = fStarScale ? edge(dx + x, fWidth, fLogicalW) : dx + x;
++						const uint32_t py = fStarScale ? edge(dy + y, fHeight, fLogicalH) : dy + y;
+ 						const uintptr_t p = phase == 0 ?
+ 						    src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)(sx + x) * 4 :
+-						    fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)(dx + x) * 4;
++						    fPixels + (uint64_t)py * fRowBytes + (uint64_t)px * 4;
+ 						uint32_t rgb;
+ 						memcpy(&rgb, (const void *)p, sizeof(rgb));
+ 						rgb &= 0x00ffffff;
+@@ -658,7 +680,21 @@
+ 				sample(0);
+ 				sample(1);
+ 			}
+-			for (int32_t y = 0; y < h; y++) {
++			if (fStarScale) {
++				const uint32_t left = edge(dx, fWidth, fLogicalW);
++				const uint32_t right = edge(dx + w, fWidth, fLogicalW);
++				const uint32_t top = edge(dy, fHeight, fLogicalH);
++				const uint32_t bottom = edge(dy + h, fHeight, fLogicalH);
++				for (uint32_t py = top; py < bottom; ++py) {
++					const uint32_t iy = (2 * py + 1) * fLogicalH / (2 * fHeight);
++					const uint32_t *in = (const uint32_t *)(src + s->offset +
++					    (uint64_t)(sy + iy - dy) * s->bytesPerRow);
++					uint32_t *out = (uint32_t *)(fPixels + (uint64_t)py * fRowBytes);
++					for (uint32_t px = left; px < right; ++px) {
++						out[px] = in[sx + fStarX[px] - dx];
++					}
++				}
++			} else for (int32_t y = 0; y < h; y++) {
+ 				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -466,6 +466,13 @@
+ 	fOffY = sweet_fb_offy(fLogicalH, panelH);
+ 	fPanelW = panelW;
+ 	fPanelH = panelH;
++	if (panelW == 1440 && panelH == 3200 && !native) {
++		// Normalize across the entire physical panel, including edge gestures.
++		fOffX = fOffY = 0;
++		fLogicalW = panelW;
++		fLogicalH = panelH;
++		IOLog("STAR26 HID full panel 1440x3200\n");
++	}
+ 	IOLog("SWEET HID: panel %dx%d logical %dx%d offset %d,%d edge %d\n",
+ 	    fPanelW, fPanelH, fLogicalW, fLogicalH, fOffX, fOffY, SWEET_TOUCH_EDGE_PX);
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -994,6 +994,39 @@
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++/* star SE11: sample state only. Do not switch rails, pin mux or clocks. */
++static void
++star_touch_probe(__unused void *arg, __unused wait_result_t result)
++{
++	touch_wait(25000);
++	printf("STAR26 TS inspect\n");
++	vm_offset_t gcc = ml_io_map(0x118000, 0x1000);
++	if (gcc) {
++		uint32_t m = touch_rd(gcc, 0x004);
++		uint32_t s = touch_rd(gcc, 0x008);
++		uint32_t se = touch_rd(gcc, 0x39c);
++		printf("STAR26 TS clocks m=%#x s=%#x se=%#x\n", m, s, se);
++		if ((m & s & se & 1u) && !((m | s | se) & 0x80000000u)) {
++			vm_offset_t base = ml_io_map(0xa8c000, 0x1000);
++			if (base) {
++				printf("STAR26 TS protocol=%u status=%#x\n",
++				    (touch_rd(base, SE_FW) >> 8) & 255u, touch_rd(base, SE_STATUS));
++			}
++		}
++	}
++	const unsigned pins[] = {22, 23, 48, 49, 50, 51, 132};
++	for (unsigned i = 0; i < sizeof(pins)/sizeof(pins[0]); i++) {
++		vm_offset_t pin = ml_io_map(0x0f000000u + 4096u * pins[i], 0x1000);
++		if (pin) {
++			printf("STAR26 TS gpio%u cfg=%#x io=%#x\n", pins[i],
++			    touch_rd(pin, 0), touch_rd(pin, 4));
++		}
++	}
++	printf("STAR26 TS probe done\n");
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
+ void
+ sweet_touch_init(void)
+ {
+@@ -1005,6 +1038,14 @@
+ 	st.started = true;
+ 	(void)PE_parse_boot_argn("sweettouch", &enabled, sizeof(enabled));
+ 	(void)PE_parse_boot_argn("sweettouchirq", &st.irq_hint, sizeof(st.irq_hint));
++	int probe = 0;
++	(void)PE_parse_boot_argn("startsprobe", &probe, sizeof(probe));
++	if (probe == 1) {
++		if (kernel_thread_start(star_touch_probe, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		}
++		return;
++	}
+ 	if (!enabled) {
+ 		printf("SWEET TOUCH: disabled (sweettouch=0)\n");
+ 		return;
